@@ -22,14 +22,18 @@ use blood_tree_engine::snapshot::{self, Change};
 use blood_tree_engine::volumes::{Volume, volumes};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::{Latest, Live, LiveText, TextEdit, Tx, Waker};
+use rune::{Latest, Live, LiveText, Mods, TextEdit, Tx, Waker};
+use rune_kit::list_nav::{TypeAhead, type_select};
 use rune_kit::{SortDir, TableState};
 
 use crate::format::{bytes, counted, percent};
+use crate::selection::Selection;
 use crate::treemap::{ColorBy, Highlight, MapRequest, Treemap};
 
 const SEARCH_LIMIT: usize = 5000;
 const DUPLICATE_MIN_SIZE: u64 = 1 << 20;
+/// More programs or windows at once would be a mistake rather than a wish.
+const MOST_OPENED: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -53,6 +57,18 @@ impl Tab {
             Tab::Duplicates => "Duplicates",
             Tab::CleanUp => "Clean up",
             Tab::Changes => "Changes",
+        }
+    }
+
+    /// The key of the tab's table.
+    pub fn table(self) -> &'static str {
+        match self {
+            Tab::Folders => "folders",
+            Tab::Files => "files",
+            Tab::Types => "types",
+            Tab::Duplicates => "duplicates",
+            Tab::CleanUp => "cleanup",
+            Tab::Changes => "changes",
         }
     }
 }
@@ -97,13 +113,30 @@ pub enum RowContent {
     Group(usize),
 }
 
+/// The key of an item's row. A list keeps its place by its keys, and ids change when items go, so the
+/// key also says which scan it is from.
+fn item_key(scan: u64, id: NodeId) -> String {
+    format!("{scan}.{id}")
+}
+
+pub fn item_of_key(key: &str) -> Option<NodeId> {
+    key.split_once('.')?.1.parse().ok()
+}
+
 impl Row {
-    fn item(id: NodeId, depth: u32) -> Row {
-        Row { key: id.to_string(), depth, content: RowContent::Item(id) }
+    fn item(scan: u64, id: NodeId, depth: u32) -> Row {
+        Row { key: item_key(scan, id), depth, content: RowContent::Item(id) }
     }
 
     fn group(index: usize) -> Row {
         Row { key: format!("g{index}"), depth: 0, content: RowContent::Group(index) }
+    }
+
+    fn item_id(&self) -> Option<NodeId> {
+        match self.content {
+            RowContent::Item(id) => Some(id),
+            RowContent::Group(_) => None,
+        }
     }
 }
 
@@ -114,6 +147,8 @@ pub struct Grouped<T: Send + 'static> {
     pub expanded: HashSet<usize>,
     pub table: TableState,
     worker: Latest<Vec<T>>,
+    /// The scan the groups are from.
+    scan: u64,
 }
 
 impl<T: Send + 'static> Grouped<T> {
@@ -124,10 +159,12 @@ impl<T: Send + 'static> Grouped<T> {
             expanded: HashSet::new(),
             table: TableState::new().key(key),
             worker: Latest::default(),
+            scan: 0,
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, scan: u64) {
+        self.scan = scan;
         self.worker.cancel();
         self.groups = None;
         self.rows.clear();
@@ -142,6 +179,25 @@ impl<T: Send + 'static> Grouped<T> {
         true
     }
 
+    /// Changes each group, or drops it when `change` returns nothing. Open groups stay open.
+    fn update(&mut self, scan: u64, change: impl Fn(T) -> Option<T>, items: impl Fn(&T) -> Vec<NodeId>) {
+        let Some(groups) = self.groups.take() else { return };
+        self.scan = scan;
+        let was_open = std::mem::take(&mut self.expanded);
+        let mut left = Vec::new();
+        self.rows.clear();
+        for (old, group) in groups.into_iter().enumerate() {
+            let Some(group) = change(group) else { continue };
+            self.rows.push(Row::group(left.len()));
+            if was_open.contains(&old) {
+                self.expanded.insert(left.len());
+                self.rows.extend(items(&group).into_iter().map(|id| Row::item(scan, id, 1)));
+            }
+            left.push(group);
+        }
+        self.groups = Some(left);
+    }
+
     fn toggle(&mut self, index: usize, items: &[NodeId]) {
         let at = self.rows.iter().position(|r| r.content == RowContent::Group(index));
         let Some(at) = at else { return };
@@ -149,7 +205,7 @@ impl<T: Send + 'static> Grouped<T> {
             self.rows.drain(at + 1..at + 1 + items.len());
         } else {
             self.expanded.insert(index);
-            self.rows.splice(at + 1..at + 1, items.iter().map(|&id| Row::item(id, 1)));
+            self.rows.splice(at + 1..at + 1, items.iter().map(|&id| Row::item(self.scan, id, 1)));
         }
     }
 }
@@ -165,6 +221,8 @@ pub struct Comparison {
     /// Bytes on disk in the older scan.
     pub before: u64,
     pub changes: Vec<Change>,
+    /// Where each change is in this scan, unless it is gone.
+    pub ids: Vec<Option<NodeId>>,
 }
 
 pub struct Job {
@@ -184,6 +242,9 @@ impl Drop for Job {
 pub struct Map {
     pub drawn: Arc<Treemap>,
     pub root: NodeId,
+    /// Folders shown before this one, and those left by going back.
+    pub visited: Vec<NodeId>,
+    undone: Vec<NodeId>,
     pub color_by: ColorBy,
     /// The view must not read this: moving the pointer changes only `outline` and [`State::pointed`].
     pub hovered: Option<NodeId>,
@@ -199,11 +260,34 @@ pub struct Map {
 /// What a finished background action reports.
 enum Outcome {
     Opened(Result<(), ActionError>),
-    Trashed(NodeId, Result<(), ActionError>),
+    Removed(Box<Removed>),
     Saved(PathBuf, io::Result<()>),
     Compared(Result<Comparison, OpenError>),
     /// The answer to the system's question whether to run as administrator.
     Elevated(Result<(), ElevationError>),
+}
+
+/// What happened to the items the user wanted gone.
+pub struct Removed {
+    gone: Vec<NodeId>,
+    /// The scan without them, and the new id of every old one.
+    left: Option<(Report, Vec<Option<NodeId>>)>,
+    error: Option<String>,
+}
+
+/// Items waiting for the user to confirm that they go.
+pub struct Confirm {
+    pub ids: Vec<NodeId>,
+    /// How many selected items must not be deleted and stay.
+    pub staying: usize,
+}
+
+/// What a rescan of the same folder should show again.
+struct Place {
+    root: PathBuf,
+    expanded: Vec<PathBuf>,
+    zoomed: PathBuf,
+    selected: Vec<PathBuf>,
 }
 
 /// An outcome and the scan it belongs to.
@@ -231,13 +315,17 @@ pub struct State {
     /// Width of the lists as a fraction of the window.
     pub split: f32,
     pub width: f32,
-    pub selected: Option<NodeId>,
+    /// One for each tab.
+    selections: [Selection; Tab::ALL.len()],
+    typed: TypeAhead,
+    /// The open list should take the keyboard in the next frame.
+    pub focus_list: bool,
     /// Describes the item under the pointer, or the selected one, or the whole scan.
     pub pointed: LiveText,
-    /// Items moved to the recycle bin since the scan.
-    pub removed: HashSet<NodeId>,
-    /// An item waiting for the user to confirm its removal.
-    pub confirming: Option<NodeId>,
+    /// Items on their way to the recycle bin.
+    leaving: Vec<NodeId>,
+    pub confirming: Option<Confirm>,
+    returning: Option<Place>,
 
     sort: (SortBy, SortDir),
     pub expanded: HashSet<NodeId>,
@@ -284,10 +372,13 @@ impl State {
             tab: Tab::Folders,
             split: 0.46,
             width: 0.0,
-            selected: None,
+            selections: Default::default(),
+            typed: TypeAhead::Idle,
+            focus_list: false,
             pointed: LiveText::new(""),
-            removed: HashSet::new(),
+            leaving: Vec::new(),
             confirming: None,
+            returning: None,
             sort: (SortBy::Allocated, SortDir::Descending),
             expanded: HashSet::new(),
             rows: Vec::new(),
@@ -308,6 +399,8 @@ impl State {
             map: Map {
                 drawn: Arc::default(),
                 root: ROOT,
+                visited: Vec::new(),
+                undone: Vec::new(),
                 color_by: ColorBy::Type,
                 hovered: None,
                 pointer: None,
@@ -336,11 +429,11 @@ impl State {
     /// Whether a worker still owes the window something.
     pub fn is_working(&self) -> bool {
         self.job.is_some()
-            || self.volume_reader.is_pending()
-            || self.map.worker.is_pending()
-            || self.searcher.is_pending()
-            || self.duplicates.worker.is_pending()
-            || self.cleanup.worker.is_pending()
+            || self.volume_reader.is_busy()
+            || self.map.worker.is_busy()
+            || self.searcher.is_busy()
+            || self.duplicates.worker.is_busy()
+            || self.cleanup.worker.is_busy()
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -381,13 +474,37 @@ impl State {
         });
         self.error = None;
         self.notice = None;
+        self.returning = None;
         self.job = Some(Job { root, progress: Progress::default(), is_saved, messages, cancelled });
     }
 
+    /// Scans the same folder again and then shows the same place.
     pub fn rescan(&mut self) {
-        if let Some(root) = self.tree().map(|t| PathBuf::from(t.name(ROOT))) {
-            self.start_scan(root);
+        let Some(tree) = self.tree() else { return };
+        let paths = |ids: &mut dyn Iterator<Item = NodeId>| ids.map(|id| tree.path(id)).collect();
+        let place = Place {
+            root: tree.path(ROOT),
+            expanded: paths(&mut self.expanded.iter().copied()),
+            zoomed: tree.path(self.map.root),
+            selected: paths(&mut self.selections[Tab::Folders as usize].sorted().into_iter()),
+        };
+        self.start_scan(place.root.clone());
+        self.returning = Some(place);
+    }
+
+    fn return_to(&mut self, place: &Place) {
+        let Some(tree) = self.tree().filter(|tree| tree.path(ROOT) == place.root) else { return };
+        let find = |paths: &[PathBuf]| paths.iter().filter_map(|path| tree.find_path(path)).collect::<Vec<_>>();
+        let (expanded, selected) = (find(&place.expanded), find(&place.selected));
+        let zoomed = place.zoomed.ancestors().find_map(|path| tree.find_path(path));
+        self.expanded.extend(expanded);
+        let selection = &mut self.selections[Tab::Folders as usize];
+        if let Some(&first) = selected.first() {
+            selection.move_to(first);
+            self.folders.select(item_key(self.scan, first));
         }
+        selection.set(selected);
+        self.map.root = zoomed.unwrap_or(ROOT);
     }
 
     /// Back to the list of drives.
@@ -407,10 +524,8 @@ impl State {
         while let Ok((scan, outcome)) = self.outcomes.1.try_recv() {
             changed = true;
             match outcome {
-                Outcome::Trashed(_, Ok(())) | Outcome::Compared(_) if scan != self.scan => {}
-                Outcome::Trashed(id, Ok(())) => {
-                    self.removed.insert(id);
-                }
+                Outcome::Removed(_) | Outcome::Compared(_) if scan != self.scan => {}
+                Outcome::Removed(removed) => self.land_removal(*removed),
                 Outcome::Opened(Ok(())) | Outcome::Elevated(Err(ElevationError::Declined)) => {}
                 Outcome::Elevated(Ok(())) => self.replaced = true,
                 Outcome::Elevated(Err(error)) => self.error = Some(error.to_string()),
@@ -420,13 +535,15 @@ impl State {
                     self.notice = None;
                     self.comparison = Some(comparison);
                     self.changes.reset_selection();
+                    self.selections[Tab::Changes as usize].clear();
                     self.open_tab(Tab::Changes);
+                    self.focus_list = true;
                 }
                 Outcome::Compared(Err(error)) => {
                     self.notice = None;
                     self.error = Some(error.to_string());
                 }
-                Outcome::Opened(Err(error)) | Outcome::Trashed(_, Err(error)) => self.error = Some(error.to_string()),
+                Outcome::Opened(Err(error)) => self.error = Some(error.to_string()),
             }
         }
         if let Some(map) = self.map.worker.take() {
@@ -436,9 +553,8 @@ impl State {
             changed = true;
         }
         if let Some(matches) = self.searcher.take() {
-            self.match_keys = matches.ids.iter().map(NodeId::to_string).collect();
             self.matches = Some(matches);
-            self.files.reset_selection();
+            self.list_files();
             self.redraw_map();
             changed = true;
         }
@@ -481,23 +597,33 @@ impl State {
                 self.match_keys.clear();
                 self.took = took;
                 self.expanded = HashSet::from([ROOT]);
-                self.selected = None;
-                self.removed.clear();
+                self.selections = Default::default();
+                self.leaving.clear();
                 self.confirming = None;
                 self.folders.reset_selection();
                 self.types.reset_selection();
-                self.duplicates.reset();
-                self.cleanup.reset();
+                self.duplicates.reset(self.scan);
+                self.cleanup.reset(self.scan);
                 self.comparison = None;
                 if self.tab == Tab::Changes {
                     self.tab = Tab::Folders;
                 }
                 self.map.root = ROOT;
+                self.map.visited.clear();
+                self.map.undone.clear();
                 self.hover(None);
                 self.map.requested = None;
+                if let Some(place) = self.returning.take() {
+                    self.return_to(&place);
+                }
                 self.rebuild_rows();
                 self.search_changed();
                 self.open_tab(self.tab);
+                self.focus_list = true;
+                // Not only for its tab: it also knows what must never be deleted.
+                if let Some(report) = self.report.clone() {
+                    self.cleanup.worker.request(report, |r| r.suggestions());
+                }
             }
             Err(error) => self.error = Some(error),
         }
@@ -507,15 +633,10 @@ impl State {
 
     pub fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
-        match tab {
-            Tab::Duplicates if self.duplicates.groups.is_none() => self.find_duplicates(),
-            Tab::CleanUp if self.cleanup.groups.is_none() => {
-                if let Some(report) = self.report.clone() {
-                    self.cleanup.worker.request(report, |r| r.suggestions());
-                }
-            }
-            _ => {}
+        if tab == Tab::Duplicates && self.duplicates.groups.is_none() {
+            self.find_duplicates();
         }
+        self.describe_pointed();
         self.redraw_map();
     }
 
@@ -526,7 +647,7 @@ impl State {
 
     fn find_duplicates(&mut self) {
         let Some(report) = self.report.clone() else { return };
-        self.duplicates.reset();
+        self.duplicates.reset(self.scan);
         let progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
         self.duplicate_progress = progress.clone();
         let (by, waker) = (self.match_by, self.waker.clone());
@@ -546,7 +667,7 @@ impl State {
         self.rows.clear();
         let mut pending = vec![(ROOT, 0)];
         while let Some((id, depth)) = pending.pop() {
-            self.rows.push(Row::item(id, depth));
+            self.rows.push(Row::item(self.scan, id, depth));
             if self.expanded.contains(&id) {
                 pending.extend(sorted_children(report, id, self.sort).into_iter().rev().map(|c| (c, depth + 1)));
             }
@@ -556,6 +677,10 @@ impl State {
     pub fn set_expanded(&mut self, id: NodeId, open: bool) {
         if open { self.expanded.insert(id) } else { self.expanded.remove(&id) };
         self.rebuild_rows();
+        // Nothing may stay selected out of sight.
+        if !open && self.selects_inside(id) {
+            self.select_row(&item_key(self.scan, id));
+        }
     }
 
     pub fn set_sort(&mut self, column: &str, dir: SortDir) {
@@ -563,7 +688,23 @@ impl State {
         self.rebuild_rows();
     }
 
+    fn selects_inside(&self, folder: NodeId) -> bool {
+        let Some(tree) = self.tree() else { return false };
+        let is_inside = |id| std::iter::successors(tree.parent(id), |&up| tree.parent(up)).any(|up| up == folder);
+        self.selection().sorted().into_iter().any(is_inside)
+    }
+
     pub fn toggle_group(&mut self, index: usize) {
+        let holds_selected = |rows: &[Row], selection: &Selection| {
+            let at = rows.iter().position(|r| r.content == RowContent::Group(index)).map_or(rows.len(), |at| at + 1);
+            rows[at..].iter().map_while(|r| r.item_id()).any(|id| selection.contains(id))
+        };
+        let selection = &self.selections[self.tab as usize];
+        let hides_selected = match self.tab {
+            Tab::Duplicates => holds_selected(&self.duplicates.rows, selection),
+            Tab::CleanUp => holds_selected(&self.cleanup.rows, selection),
+            _ => false,
+        };
         match self.tab {
             Tab::Duplicates => {
                 let ids = self.duplicates.groups.as_ref().and_then(|g| g.get(index)).map(|g| g.ids.clone());
@@ -575,6 +716,9 @@ impl State {
             }
             _ => {}
         }
+        if hides_selected {
+            self.select_row(&format!("g{index}"));
+        }
     }
 
     pub fn search_changed(&mut self) {
@@ -583,8 +727,8 @@ impl State {
         match Query::parse(&self.search.text, SystemTime::now()) {
             Ok(query) if query.is_empty() => {
                 self.searcher.cancel();
-                self.match_keys = report.largest.iter().map(NodeId::to_string).collect();
                 self.matches = None;
+                self.list_files();
                 self.redraw_map();
             }
             Ok(query) => self.searcher.request((report, query), |(r, q)| r.search(&q, SEARCH_LIMIT)),
@@ -597,13 +741,196 @@ impl State {
         self.search = TextEdit::new(query);
         self.search_changed();
         self.open_tab(Tab::Files);
+        self.focus_list = true;
+    }
+
+    /// The files the Files tab lists.
+    fn files_listed(&self) -> &[NodeId] {
+        match (&self.matches, &self.report) {
+            (Some(matches), _) => &matches.ids,
+            (None, Some(report)) => &report.largest,
+            (None, None) => &[],
+        }
+    }
+
+    fn list_files(&mut self) {
+        self.match_keys = self.files_listed().iter().map(|&id| item_key(self.scan, id)).collect();
+        let listed: HashSet<NodeId> = self.files_listed().iter().copied().collect();
+        self.selections[Tab::Files as usize].renumber(|id| listed.contains(&id).then_some(id));
+        if self.files.cursor().is_some_and(|key| !self.match_keys.iter().any(|k| k == key)) {
+            self.files.reset_selection();
+        }
+        self.describe_pointed();
     }
 
     // Selection
 
-    pub fn select(&mut self, id: NodeId) {
-        self.selected = Some(id);
+    /// What is selected in the open list. The map, the status line and every action go by it.
+    pub fn selection(&self) -> &Selection {
+        &self.selections[self.tab as usize]
+    }
+
+    fn table(&self) -> &TableState {
+        match self.tab {
+            Tab::Folders => &self.folders,
+            Tab::Files => &self.files,
+            Tab::Types => &self.types,
+            Tab::Duplicates => &self.duplicates.table,
+            Tab::CleanUp => &self.cleanup.table,
+            Tab::Changes => &self.changes,
+        }
+    }
+
+    /// The key of the row the keyboard is on.
+    pub fn cursor_key(&self) -> Option<&str> {
+        self.table().cursor()
+    }
+
+    fn table_mut(&mut self) -> &mut TableState {
+        match self.tab {
+            Tab::Folders => &mut self.folders,
+            Tab::Files => &mut self.files,
+            Tab::Types => &mut self.types,
+            Tab::Duplicates => &mut self.duplicates.table,
+            Tab::CleanUp => &mut self.cleanup.table,
+            Tab::Changes => &mut self.changes,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        match self.tab {
+            Tab::Folders => self.rows.len(),
+            Tab::Files => self.match_keys.len(),
+            Tab::Types => self.report.as_ref().map_or(0, |r| r.types.len()),
+            Tab::Duplicates => self.duplicates.rows.len(),
+            Tab::CleanUp => self.cleanup.rows.len(),
+            Tab::Changes => self.comparison.as_ref().map_or(0, |c| c.ids.len()),
+        }
+    }
+
+    /// The key and the name of a row in the open list.
+    fn row<'a>(&'a self, i: usize) -> Option<(String, &'a str)> {
+        let report = self.report.as_ref()?;
+        let nested = |row: &Row, title: &dyn Fn(usize) -> Option<&'a str>| {
+            let name = match row.content {
+                RowContent::Item(id) => report.tree.name(id),
+                RowContent::Group(g) => title(g)?,
+            };
+            Some((row.key.clone(), name))
+        };
+        match self.tab {
+            Tab::Folders => nested(self.rows.get(i)?, &|_| None),
+            Tab::Files => self.files_listed().get(i).map(|&id| (item_key(self.scan, id), report.tree.name(id))),
+            Tab::Types => report.types.get(i).map(|t| (format!(".{}", t.extension), t.extension.as_str())),
+            Tab::Duplicates => nested(self.duplicates.rows.get(i)?, &|g| Some(report.tree.name(*self.duplicates.groups.as_ref()?.get(g)?.ids.first()?))),
+            Tab::CleanUp => nested(self.cleanup.rows.get(i)?, &|g| Some(self.cleanup.groups.as_ref()?.get(g)?.title.as_str())),
+            Tab::Changes => {
+                let change = self.comparison.as_ref()?.changes.get(i)?;
+                Some((i.to_string(), change.path.file_name().and_then(|n| n.to_str()).unwrap_or_default()))
+            }
+        }
+    }
+
+    /// The items of the open list from top to bottom.
+    fn listed(&self) -> Vec<NodeId> {
+        let items = |rows: &[Row]| rows.iter().filter_map(Row::item_id).collect();
+        match self.tab {
+            Tab::Folders => items(&self.rows),
+            Tab::Files => self.files_listed().to_vec(),
+            Tab::Types => Vec::new(),
+            Tab::Duplicates => items(&self.duplicates.rows),
+            Tab::CleanUp => items(&self.cleanup.rows),
+            Tab::Changes => self.comparison.iter().flat_map(|c| &c.ids).filter_map(|&id| id).collect(),
+        }
+    }
+
+    /// The item behind a row's key in the open list.
+    fn item_of(&self, key: &str) -> Option<NodeId> {
+        match self.tab {
+            Tab::Types => None,
+            Tab::Changes => *self.comparison.as_ref()?.ids.get(key.parse::<usize>().ok()?)?,
+            _ => item_of_key(key),
+        }
+    }
+
+    /// Takes a click or an arrow key that landed on a row.
+    pub fn press_row(&mut self, key: &str, mods: Mods) {
+        let listed = if mods.shift { self.listed() } else { Vec::new() };
+        let item = self.item_of(key);
+        let suggestion = key.strip_prefix('g').and_then(|g| self.cleanup.groups.as_ref()?.get(g.parse::<usize>().ok()?));
+        // A suggestion stands for what it suggests. Copies are only picked one by one, or all of them could go.
+        let group = suggestion.filter(|_| self.tab == Tab::CleanUp).map(suggested);
+        self.error = None;
+        let selection = &mut self.selections[self.tab as usize];
+        match item {
+            Some(id) => selection.pick(id, mods, &listed),
+            None => {
+                selection.clear();
+                selection.set(group.unwrap_or_default());
+            }
+        }
         self.describe_pointed();
+        self.redraw_map();
+    }
+
+    /// Selects one row, whoever asked for it.
+    fn select_row(&mut self, key: &str) {
+        self.table_mut().select(key);
+        self.press_row(key, Mods::NONE);
+    }
+
+    /// Prepares a right click on a row: it keeps a selection that holds the row, else selects the row.
+    pub fn aim_at_row(&mut self, key: &str) {
+        if !self.item_of(key).is_some_and(|id| self.selection().contains(id)) {
+            self.select_row(key);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        let Some(report) = &self.report else { return };
+        let ids = match self.tab {
+            // All rows would include the folder that was scanned, so this takes one folder's contents.
+            Tab::Folders => {
+                let folder = self.selection().current().and_then(|id| report.tree.parent(id)).unwrap_or(ROOT);
+                report.children_by_size(folder).to_vec()
+            }
+            Tab::Files => self.files_listed().to_vec(),
+            // These hold every copy of a file, or things to look at first.
+            Tab::Types | Tab::Duplicates | Tab::CleanUp | Tab::Changes => return,
+        };
+        self.selections[self.tab as usize].set(ids);
+        self.describe_pointed();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selections[self.tab as usize].clear();
+        self.table_mut().reset_selection();
+        self.describe_pointed();
+        self.redraw_map();
+    }
+
+    /// Moves to the next row whose name starts with what was typed.
+    pub fn jump_to(&mut self, text: &str, tx: &mut Tx) {
+        let prefix = self.typed.step(text, tx.clock());
+        let count = self.row_count();
+        let at = self.table().cursor().and_then(|key| (0..count).find(|&i| self.row(i).is_some_and(|(k, _)| k == key)));
+        let found = type_select(&prefix, at, count, |i| self.row(i).map_or("", |(_, name)| name));
+        if let Some((key, _)) = found.and_then(|i| self.row(i)) {
+            self.table_mut().reveal(key.clone(), tx);
+            self.press_row(&key, Mods::NONE);
+        }
+    }
+
+    pub fn move_to_first_row(&mut self, tx: &mut Tx) {
+        if let Some((key, _)) = self.row(0) {
+            self.table_mut().reveal(key.clone(), tx);
+            self.press_row(&key, Mods::NONE);
+        }
+    }
+
+    /// Bytes on disk of everything selected, counting nothing twice.
+    pub fn selected_bytes(&self) -> u64 {
+        self.tree().map_or(0, |tree| total(tree, &self.selection().topmost(tree)))
     }
 
     /// Outlines what is under the pointer in the map without rebuilding the view.
@@ -625,7 +952,7 @@ impl State {
     fn describe_pointed(&self) {
         let Some(tree) = self.tree() else { return };
         let files = |id| counted(u64::from(tree.files(id)), "file");
-        let description = match self.map.hovered.or(self.selected) {
+        let description = match self.map.hovered.or(self.selection().current()) {
             Some(id) => {
                 let share = percent(tree.counted(id) as f32 / tree.allocated(ROOT).max(1) as f32);
                 let files = if tree.is_dir(id) { format!(", {}", files(id)) } else { String::new() };
@@ -638,20 +965,40 @@ impl State {
         self.pointed.set(description);
     }
 
-    /// Selects an item and opens the folders above it so its row is visible.
+    /// Selects an item in the folder list, with the folders above it open.
     pub fn reveal(&mut self, id: NodeId, tx: &mut Tx) {
+        self.reveal_with(id, Mods::NONE, tx);
+    }
+
+    fn reveal_with(&mut self, id: NodeId, mods: Mods, tx: &mut Tx) {
         let Some(report) = &self.report else { return };
         let mut at = id;
         while let Some(parent) = report.tree.parent(at) {
             self.expanded.insert(parent);
             at = parent;
         }
-        self.select(id);
         self.rebuild_rows();
         if self.tab != Tab::Folders {
             self.open_tab(Tab::Folders);
         }
-        self.folders.reveal(id.to_string(), tx);
+        self.focus_list = true;
+        let key = item_key(self.scan, id);
+        self.folders.reveal(key.clone(), tx);
+        self.press_row(&key, mods);
+    }
+
+    /// Takes a click in the map. It selects in the open list if the item is there, else in the folder list.
+    pub fn press_tile(&mut self, id: NodeId, mods: Mods, tx: &mut Tx) {
+        // Tiles have no order, so Shift adds one like Ctrl does.
+        let mods = if mods.shift || mods.cmd { Mods { cmd: true, ..Mods::NONE } } else { Mods::NONE };
+        if matches!(self.tab, Tab::Folders | Tab::Types | Tab::Changes) || !self.listed().contains(&id) {
+            self.reveal_with(id, mods, tx);
+        } else {
+            self.focus_list = true;
+            let key = item_key(self.scan, id);
+            self.table_mut().reveal(key.clone(), tx);
+            self.press_row(&key, mods);
+        }
     }
 
     // Treemap
@@ -659,8 +1006,34 @@ impl State {
     pub fn zoom_to(&mut self, id: NodeId) {
         let Some(tree) = self.tree() else { return };
         let folder = if tree.is_dir(id) { Some(id) } else { tree.parent(id) };
-        self.map.root = folder.unwrap_or(ROOT);
-        self.redraw_map();
+        let folder = folder.unwrap_or(ROOT);
+        if folder != self.map.root {
+            self.map.visited.push(self.map.root);
+            self.map.undone.clear();
+            self.map.root = folder;
+            self.redraw_map();
+        }
+    }
+
+    /// Shows the folder that was in the map before.
+    pub fn zoom_back(&mut self) {
+        if let Some(folder) = self.map.visited.pop() {
+            self.map.undone.push(std::mem::replace(&mut self.map.root, folder));
+            self.redraw_map();
+        }
+    }
+
+    pub fn zoom_forward(&mut self) {
+        if let Some(folder) = self.map.undone.pop() {
+            self.map.visited.push(std::mem::replace(&mut self.map.root, folder));
+            self.redraw_map();
+        }
+    }
+
+    pub fn zoom_to_selected(&mut self) {
+        if let Some(id) = self.selection().only() {
+            self.zoom_to(id);
+        }
     }
 
     pub fn zoom_out(&mut self) {
@@ -718,11 +1091,7 @@ impl State {
         let group = |table: &TableState| table.cursor()?.strip_prefix('g')?.parse::<usize>().ok();
         match self.tab {
             Tab::Folders => None,
-            Tab::Changes => {
-                let report = self.report.as_ref()?;
-                let change = self.comparison.as_ref()?.changes.get(self.changes.cursor()?.parse::<usize>().ok()?)?;
-                sorted(&[report.tree.find_path(&change.path)?])
-            }
+            Tab::Changes => sorted(&[self.selection().current()?]),
             Tab::Files => sorted(&self.matches.as_ref()?.ids),
             Tab::Types => self.types.cursor().map(|key| Highlight::Extension(key[1..].to_owned())),
             Tab::Duplicates => sorted(&self.duplicates.groups.as_ref()?.get(group(&self.duplicates.table)?)?.ids),
@@ -732,21 +1101,50 @@ impl State {
 
     // Actions on items
 
-    pub fn act(&self, id: NodeId, action: fn(&Path) -> Result<(), ActionError>) {
-        self.in_background(id, move |path| Outcome::Opened(action(&path)));
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.tree().map(|tree| self.selection().sorted().into_iter().map(|id| tree.path(id)).collect()).unwrap_or_default()
     }
 
-    pub fn show_properties(&mut self, id: NodeId) {
-        let Some(path) = self.tree().map(|t| t.path(id)) else { return };
-        if let Err(error) = actions::properties(&path) {
-            self.error = Some(error.to_string());
+    /// Opens files in their programs and folders in the file manager.
+    pub fn open_selected(&mut self) {
+        self.act(self.selected_paths(), actions::open);
+    }
+
+    /// Shows the selected items in the file manager, with one window for each folder that holds some.
+    pub fn reveal_selected(&mut self) {
+        let mut paths = self.selected_paths();
+        let mut folders = HashSet::new();
+        paths.retain(|path| folders.insert(path.parent().map(Path::to_owned)));
+        self.act(paths, actions::reveal);
+    }
+
+    pub fn open_terminal(&mut self) {
+        self.act(self.selected_paths(), actions::terminal_here);
+    }
+
+    fn act(&mut self, paths: Vec<PathBuf>, action: fn(&Path) -> Result<(), ActionError>) {
+        if paths.len() > MOST_OPENED {
+            self.error = Some(format!("Only {MOST_OPENED} can be opened at once. {} are selected.", self.selection().len()));
+            return;
+        }
+        for path in paths {
+            // The system may take long, for example to wake a disk.
+            self.spawn(move || Outcome::Opened(action(&path)));
         }
     }
 
-    /// Runs a call into the system that may take long, such as one to a sleeping disk.
-    fn in_background(&self, id: NodeId, run: impl FnOnce(PathBuf) -> Outcome + Send + 'static) {
-        if let Some(path) = self.tree().map(|t| t.path(id)) {
-            self.spawn(move || run(path));
+    pub fn copy_paths(&self, tx: &mut Tx) {
+        let lines: Vec<String> = self.selected_paths().iter().map(|path| path.display().to_string()).collect();
+        if !lines.is_empty() {
+            tx.copy(lines.join(if cfg!(windows) { "\r\n" } else { "\n" }));
+        }
+    }
+
+    pub fn show_properties(&mut self) {
+        let Some(path) = self.selection().only().and_then(|id| Some(self.tree()?.path(id))) else { return };
+        // Its window belongs to the calling thread, so this one cannot go to a worker.
+        if let Err(error) = actions::properties(&path) {
+            self.error = Some(error.to_string());
         }
     }
 
@@ -780,10 +1178,14 @@ impl State {
         let Some(report) = self.report.clone() else { return };
         self.notice = Some("Comparing...".to_owned());
         self.spawn(move || {
-            Outcome::Compared(saved::open(&file).map(|before| Comparison {
-                since: before.saved.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string(),
-                before: before.tree.allocated(ROOT),
-                changes: snapshot::compare(&before.tree, &report.tree),
+            Outcome::Compared(saved::open(&file).map(|before| {
+                let changes = snapshot::compare(&before.tree, &report.tree);
+                Comparison {
+                    since: before.saved.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string(),
+                    before: before.tree.allocated(ROOT),
+                    ids: changes.iter().map(|change| report.tree.find_path(&change.path)).collect(),
+                    changes,
+                }
             }))
         });
     }
@@ -799,29 +1201,159 @@ impl State {
         self.spawn(move || Outcome::Elevated(elevation::relaunch_elevated(root.as_slice())));
     }
 
-    /// Whether the window may offer to delete an item.
-    pub fn can_remove(&self, id: NodeId) -> bool {
-        let is_kept = || self.cleanup.groups.iter().flatten().any(|suggestion| suggestion.keep.contains(&id));
-        id != ROOT && !self.is_saved && !self.is_removed(id) && !is_kept()
-    }
-
-    /// Opens the question whether to delete an item.
-    pub fn ask_to_remove(&mut self, id: NodeId) {
-        if self.can_remove(id) {
-            self.confirming = Some(id);
+    /// Why an item has to stay, or nothing when the window may offer to delete it.
+    fn reason_to_stay(&self, id: NodeId) -> Option<&'static str> {
+        let (Some(tree), Some(suggestions)) = (self.tree(), &self.cleanup.groups) else {
+            return Some("Still checking what must not be deleted. Try again in a moment.");
+        };
+        let holds = |kept: &NodeId| std::iter::successors(Some(*kept), |&at| tree.parent(at)).any(|at| at == id);
+        if id == ROOT {
+            Some("The folder that was scanned cannot be deleted here.")
+        } else if self.is_saved {
+            Some("This scan was read from a file, so nothing can be deleted from here.")
+        } else if !self.leaving.is_empty() {
+            Some("Other items are still being deleted.")
+        } else if suggestions.iter().flat_map(|s| &s.keep).any(holds) {
+            Some("This holds the disk of Docker or a Linux system, which must not be deleted by hand.")
+        } else {
+            None
         }
     }
 
-    pub fn confirm_removal(&mut self) {
-        let Some(id) = self.confirming.take().filter(|&id| self.can_remove(id)) else { return };
-        self.in_background(id, move |path| Outcome::Trashed(id, actions::trash(&[path])));
+    /// Whether the window may offer to delete an item.
+    pub fn can_remove(&self, id: NodeId) -> bool {
+        self.reason_to_stay(id).is_none()
     }
 
-    pub fn is_removed(&self, id: NodeId) -> bool {
-        let Some(tree) = self.tree() else { return false };
-        !self.removed.is_empty()
-            && std::iter::successors(Some(id), |&at| tree.parent(at)).any(|at| self.removed.contains(&at))
+    /// Opens the question whether to delete what is selected.
+    pub fn ask_to_remove(&mut self) {
+        let Some(tree) = self.tree() else { return };
+        let (ids, staying): (Vec<NodeId>, Vec<NodeId>) = self.selection().topmost(tree).into_iter().partition(|&id| self.can_remove(id));
+        if ids.is_empty() {
+            self.error = staying.first().and_then(|&id| self.reason_to_stay(id)).map(str::to_owned);
+        } else {
+            self.confirming = Some(Confirm { ids, staying: staying.len() });
+        }
     }
+
+    /// How many files with known duplicates would lose their last copy.
+    pub fn lost_with(&self, ids: &[NodeId]) -> usize {
+        let Some(tree) = self.tree() else { return 0 };
+        let going: HashSet<NodeId> = ids.iter().copied().collect();
+        let goes = |id: &NodeId| std::iter::successors(Some(*id), |&at| tree.parent(at)).any(|at| going.contains(&at));
+        self.duplicates.groups.iter().flatten().filter(|group| group.ids.iter().all(goes)).count()
+    }
+
+    pub fn confirm_removal(&mut self) {
+        let Some(Confirm { mut ids, .. }) = self.confirming.take() else { return };
+        ids.retain(|&id| self.can_remove(id));
+        let Some(report) = self.report.clone().filter(|_| !ids.is_empty()) else { return };
+        self.leaving = ids.clone();
+        self.notice = Some(format!("Moving {} to the {BIN}...", counted(ids.len() as u64, "item")));
+        self.spawn(move || Outcome::Removed(Box::new(remove(&report, ids))));
+    }
+
+    /// Whether an item is on its way to the recycle bin.
+    pub fn is_leaving(&self, id: NodeId) -> bool {
+        let Some(tree) = self.tree() else { return false };
+        !self.leaving.is_empty() && std::iter::successors(Some(id), |&at| tree.parent(at)).any(|at| self.leaving.contains(&at))
+    }
+
+    pub fn land_removal(&mut self, removed: Removed) {
+        self.leaving.clear();
+        self.notice = None;
+        self.error = removed.error;
+        let Some(tree) = self.tree() else { return };
+        if !removed.gone.is_empty() {
+            let (count, bytes) = (counted(removed.gone.len() as u64, "item"), bytes(total(tree, &removed.gone)));
+            self.notice = Some(format!("Moved {count} ({bytes}) to the {BIN}"));
+        }
+        if let Some((report, ids)) = removed.left {
+            self.replace_report(report, &ids);
+        }
+    }
+
+    /// Swaps in the same scan without some of its items. Everything that holds an id has to follow.
+    fn replace_report(&mut self, report: Report, ids: &[Option<NodeId>]) {
+        let listed = self.listed();
+        let Some(old) = self.report.take() else { return };
+        let now = |id: NodeId| ids[id as usize];
+        let first_gone = listed.iter().position(|&id| now(id).is_none()).unwrap_or(listed.len());
+        let (before, after) = listed.split_at(first_gone);
+        let next = after.iter().find_map(|&id| now(id)).or_else(|| before.iter().rev().find_map(|&id| now(id)));
+
+        self.scan += 1;
+        self.expanded = self.expanded.iter().filter_map(|&id| now(id)).collect();
+        self.selections.iter_mut().for_each(|selection| selection.renumber(now));
+        if let Some(matches) = &mut self.matches {
+            matches.ids = matches.ids.iter().filter_map(|&id| now(id)).collect();
+        }
+        if let Some(comparison) = &mut self.comparison {
+            comparison.ids.iter_mut().for_each(|id| *id = id.and_then(now));
+        }
+        let left = |old: &[NodeId]| old.iter().filter_map(|&id| now(id)).collect::<Vec<_>>();
+        self.duplicates.update(self.scan, |group| Some(left(&group.ids)).filter(|ids| ids.len() > 1).map(|ids| DuplicateGroup::new(&report.tree, ids)), |group| group.ids.clone());
+        self.cleanup.update(
+            self.scan,
+            |mut suggestion| {
+                (suggestion.ids, suggestion.keep) = (left(&suggestion.ids), left(&suggestion.keep));
+                suggestion.bytes = suggested(&suggestion).iter().map(|&id| report.tree.counted(id)).sum();
+                (suggestion.bytes > 0).then_some(suggestion)
+            },
+            suggested,
+        );
+
+        let map = &mut self.map;
+        map.root = std::iter::successors(Some(map.root), |&at| old.tree.parent(at)).find_map(now).unwrap_or(ROOT);
+        (map.visited, map.undone) = (left(&map.visited), left(&map.undone));
+        map.worker.cancel();
+        map.requested = None;
+        map.hovered = None;
+        map.drawn = Arc::new(map.drawn.renumbered(now));
+        self.report = Some(Arc::new(report));
+
+        self.rebuild_rows();
+        self.list_files();
+        self.search_changed();
+        if self.duplicates.groups.is_none() && self.duplicates.worker.is_busy() {
+            self.find_duplicates();
+        }
+        if let Some(next) = next.filter(|_| self.tab != Tab::Changes) {
+            let key = item_key(self.scan, next);
+            self.table_mut().select(key);
+            self.selections[self.tab as usize].move_to(next);
+        }
+        self.point_at(self.map.pointer);
+        self.redraw_map();
+    }
+}
+
+pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+
+/// Moves items to the recycle bin and looks at the disk for what really went.
+fn remove(report: &Report, ids: Vec<NodeId>) -> Removed {
+    let paths: Vec<PathBuf> = ids.iter().map(|&id| report.tree.path(id)).collect();
+    let error = actions::trash(&paths).err().map(|error| error.to_string());
+    without_missing(report, ids, error)
+}
+
+/// The scan without those of the items that are no longer on the disk.
+pub fn without_missing(report: &Report, ids: Vec<NodeId>, error: Option<String>) -> Removed {
+    let paths: Vec<PathBuf> = ids.iter().map(|&id| report.tree.path(id)).collect();
+    let is_gone = |path: &PathBuf| path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let gone: Vec<NodeId> = ids.into_iter().zip(&paths).filter(|(_, path)| is_gone(path)).map(|(id, _)| id).collect();
+    if gone.is_empty() {
+        return Removed { gone, left: None, error };
+    }
+    match report.tree.without(&gone) {
+        Ok((tree, new_ids)) => Removed { gone, left: Some((Report::new(tree), new_ids)), error },
+        Err(broken) => Removed { gone, left: None, error: error.or(Some(format!("Rescan to update the lists. {broken}"))) },
+    }
+}
+
+/// Bytes on disk of items that do not contain each other.
+fn total(tree: &Tree, ids: &[NodeId]) -> u64 {
+    ids.iter().map(|&id| tree.counted(id)).sum()
 }
 
 /// Everything a suggestion is about, including what only its own program should remove.

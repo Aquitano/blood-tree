@@ -8,16 +8,55 @@ use blood_tree_engine::duplicates::MatchBy;
 use blood_tree_engine::kind::Kind;
 use blood_tree_engine::scan::{Flags, NodeId, ROOT, Tree};
 use blood_tree_engine::snapshot::ChangeKind;
-use rune::{Align, El, col, el, icon, row, spacer, text};
+use rune::{Align, Anim, Color, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Cell, Kit, SegmentedControl, Table, TableColumn, TableRowNesting};
 
 use crate::format::{bytes, change, count, counted, date, percent};
-use crate::state::{Row, RowContent, State};
+use crate::state::{Row, RowContent, State, item_of_key};
 use crate::{icons, theme};
 
-/// Table keys are node ids written by this program, so parsing cannot fail.
+/// The window writes these keys itself, so they always name an item.
 fn node(key: &str) -> NodeId {
-    key.parse().unwrap_or(ROOT)
+    item_of_key(key).unwrap_or(ROOT)
+}
+
+/// How rows show what is selected. The table itself knows of one row only.
+#[derive(Clone, Copy)]
+struct RowLook {
+    selected: Color,
+    hovered: Color,
+    focus: Color,
+}
+
+impl RowLook {
+    fn new(k: &Kit) -> RowLook {
+        let style = theme::table(k);
+        RowLook { selected: style.selected, hovered: style.stripe.mix(style.selected, 0.5), focus: k.c.text_base.alpha(0.45) }
+    }
+
+    fn item(self, s: &State, id: NodeId, key: &str, el: El) -> El {
+        let selection = s.selection();
+        let is_selected = selection.contains(id);
+        let (fill, hovered) = if is_selected { (self.selected, self.selected) } else { (Color::TRANSPARENT, self.hovered) };
+        let el = self.group(key, el).fill(fill).hover(hovered).hover_motion(Anim::INSTANT, Anim::INSTANT);
+        // Shows where the keyboard is when the selection alone does not.
+        if selection.current() == Some(id) && selection.only() != Some(id) { el.outline(1.0, -1.0, self.focus) } else { el }
+    }
+
+    fn group(self, key: &str, el: El) -> El {
+        let key = key.to_owned();
+        el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| {
+            s.aim_at_row(&key);
+            super::open_item_menu(s, at, tx);
+        })
+    }
+}
+
+/// Enter or a double click on an item. Two quick clicks with Ctrl or Shift only select.
+fn open_row(s: &mut State, _: &str, tx: &mut Tx) {
+    if !tx.mods().shift && !tx.mods().cmd {
+        s.open_selected();
+    }
 }
 
 fn number(title: &'static str, id: &'static str, width: f32) -> TableColumn {
@@ -27,8 +66,8 @@ fn number(title: &'static str, id: &'static str, width: f32) -> TableColumn {
 /// Name with the colour its tile has in the map, or a folder glyph.
 fn name_cell(s: &State, tree: &Tree, id: NodeId, k: &Kit) -> Cell {
     let info = tree.info(id);
-    let note = if s.is_removed(id) {
-        Some("removed")
+    let note = if s.is_leaving(id) {
+        Some("being deleted")
     } else if tree.is_unreadable(id) {
         Some("no access")
     } else if tree.is_link(id) {
@@ -68,7 +107,7 @@ fn share_cell(share: f32, width: f32, k: &Kit) -> Cell {
 }
 
 pub fn folders(s: &State, k: &Kit) -> El {
-    let kit = k.clone();
+    let (kit, look) = (k.clone(), RowLook::new(k));
     Table::new(
         |s: &State| &s.folders,
         |s: &mut State| &mut s.folders,
@@ -99,14 +138,14 @@ pub fn folders(s: &State, k: &Kit) -> El {
         let has_children = s.tree().is_some_and(|t| !t.children(id).is_empty());
         TableRowNesting::new(s.rows[i].depth, has_children.then(|| s.expanded.contains(&id)))
     })
-    .row(|s: &State, i, el| match s.rows[i].content {
-        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el.press_on_down(),
+    .row(move |s: &State, i, el| match s.rows[i].content {
+        RowContent::Item(id) => look.item(s, id, &s.rows[i].key, el),
+        RowContent::Group(_) => look.group(&s.rows[i].key, el),
     })
     .on_toggle(|s: &mut State, key, open, _| s.set_expanded(node(key), open))
     .on_sort(|s: &mut State, column, dir, _| s.set_sort(column, dir))
-    .on_select(|s: &mut State, key, _| s.select(node(key)))
-    .on_open(|s: &mut State, key, _| s.zoom_to(node(key)))
+    .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
+    .on_open(open_row)
     .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
@@ -136,7 +175,7 @@ pub fn files(s: &State, k: &Kit) -> El {
         }
         (None, None) => text(format!("The {} largest files", count(s.match_keys.len() as u64))).font(k.ty.small).color(k.c.text_muted),
     };
-    let kit = k.clone();
+    let (kit, look) = (k.clone(), RowLook::new(k));
     let table = Table::new(
         |s: &State| &s.files,
         |s: &mut State| &mut s.files,
@@ -159,12 +198,12 @@ pub fn files(s: &State, k: &Kit) -> El {
             _ => Cell::text(date(tree.info(id).modified)).muted(),
         }
     })
-    .row(|s: &State, i, el| {
-        let id = node(&s.match_keys[i]);
-        el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx))
+    .row(move |s: &State, i, el| {
+        let key = &s.match_keys[i];
+        look.item(s, node(key), key, el)
     })
-    .on_select(|s: &mut State, key, _| s.select(node(key)))
-    .on_open(|s: &mut State, key, tx| s.reveal(node(key), tx))
+    .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
+    .on_open(open_row)
     .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
@@ -249,13 +288,6 @@ fn group_of(key: &str) -> Option<usize> {
     key.strip_prefix('g')?.parse().ok()
 }
 
-fn picked(s: &mut State, key: &str) {
-    if group_of(key).is_none() {
-        s.select(node(key));
-    }
-    s.redraw_map();
-}
-
 pub fn duplicates(s: &State, k: &Kit) -> El {
     let by = [MatchBy::NameAndSize, MatchBy::Content];
     let picker = SegmentedControl::new(&["Same name and size", "Same contents"], by.iter().position(|b| *b == s.match_by))
@@ -279,7 +311,7 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
     if groups.is_empty() {
         return with_note(note, message("No duplicates over 1 MB".into(), "Smaller files are skipped.", k), k);
     }
-    let kit = k.clone();
+    let (kit, look) = (k.clone(), RowLook::new(k));
     let table = Table::new(
         |s: &State| &s.duplicates.table,
         |s: &mut State| &mut s.duplicates.table,
@@ -304,15 +336,15 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
         }
     })
     .row_nesting(|s: &State, i| nesting(&s.duplicates.rows, i, |g| s.duplicates.expanded.contains(&g)))
-    .row(|s: &State, i, el| match s.duplicates.rows[i].content {
-        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el.press_on_down(),
+    .row(move |s: &State, i, el| match s.duplicates.rows[i].content {
+        RowContent::Item(id) => look.item(s, id, &s.duplicates.rows[i].key, el),
+        RowContent::Group(_) => look.group(&s.duplicates.rows[i].key, el),
     })
     .on_toggle(|s: &mut State, key, _, _| group_of(key).into_iter().for_each(|g| s.toggle_group(g)))
-    .on_select(|s: &mut State, key, _| picked(s, key))
+    .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
     .on_open(|s: &mut State, key, tx| match group_of(key) {
         Some(g) => s.toggle_group(g),
-        None => s.reveal(node(key), tx),
+        None => open_row(s, key, tx),
     })
     .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
@@ -329,7 +361,7 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
         return message("Nothing obvious to clean up".into(), "No caches, build output or leftovers were found here.", k);
     }
     let note = text("Suggestions only. Nothing is removed until you choose it.").font(k.ty.small).color(k.c.text_muted);
-    let kit = k.clone();
+    let (kit, look) = (k.clone(), RowLook::new(k));
     let mut style = theme::table(k);
     style.row_height = 44.0;
     let table = Table::new(
@@ -366,21 +398,21 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
                     .child(text(tree.name(id)).font(kit.ty.ui).color(kit.c.text_base).truncate())
                     .child(text(parent_path(tree, id)).font(kit.ty.small).color(kit.c.text_muted).truncate_middle()),
             ),
-            (RowContent::Item(id), "safety") if s.is_removed(id) => Cell::text("Removed").muted(),
+            (RowContent::Item(id), "safety") if s.is_leaving(id) => Cell::text("Being deleted").muted(),
             (RowContent::Item(id), "allocated") => Cell::text(bytes(tree.allocated(id))),
             _ => Cell::text(""),
         }
     })
     .row_nesting(|s: &State, i| nesting(&s.cleanup.rows, i, |g| s.cleanup.expanded.contains(&g)))
-    .row(|s: &State, i, el| match s.cleanup.rows[i].content {
-        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el.press_on_down(),
+    .row(move |s: &State, i, el| match s.cleanup.rows[i].content {
+        RowContent::Item(id) => look.item(s, id, &s.cleanup.rows[i].key, el),
+        RowContent::Group(_) => look.group(&s.cleanup.rows[i].key, el),
     })
     .on_toggle(|s: &mut State, key, _, _| group_of(key).into_iter().for_each(|g| s.toggle_group(g)))
-    .on_select(|s: &mut State, key, _| picked(s, key))
+    .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
     .on_open(|s: &mut State, key, tx| match group_of(key) {
         Some(g) => s.toggle_group(g),
-        None => s.reveal(node(key), tx),
+        None => open_row(s, key, tx),
     })
     .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
@@ -397,7 +429,7 @@ pub fn changes(s: &State, k: &Kit) -> El {
     if comparison.changes.is_empty() {
         return with_note(note, message("Nothing changed".into(), "Both scans hold the same files.", k), k);
     }
-    let kit = k.clone();
+    let (kit, look) = (k.clone(), RowLook::new(k));
     let mut style = theme::table(k);
     style.row_height = 40.0;
     let table = Table::new(
@@ -439,14 +471,12 @@ pub fn changes(s: &State, k: &Kit) -> El {
             _ => Cell::text(change(c.delta())),
         }
     })
-    .row(|_: &State, _, el| el.press_on_down())
-    .on_select(|s: &mut State, _, _| s.redraw_map())
-    .on_open(|s: &mut State, key, tx| {
-        let path = key.parse::<usize>().ok().and_then(|i| s.comparison.as_ref()?.changes.get(i)).map(|c| c.path.clone());
-        if let Some(id) = path.and_then(|p| s.tree()?.find_path(&p)) {
-            s.reveal(id, tx);
-        }
+    .row(move |s: &State, i, el| match s.comparison.as_ref().and_then(|c| c.ids[i]) {
+        Some(id) => look.item(s, id, &i.to_string(), el),
+        None => el.press_on_down(),
     })
+    .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
+    .on_open(open_row)
     .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)

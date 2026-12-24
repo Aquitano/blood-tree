@@ -111,6 +111,13 @@ impl Treemap {
         self.tiles.iter().find(hit).or_else(|| self.folders.iter().rev().find(hit)).map(|t| t.id)
     }
 
+    /// The same picture for a tree in which items have other ids or are gone.
+    pub fn renumbered(&self, now: impl Fn(NodeId) -> Option<NodeId>) -> Treemap {
+        let tiles = |tiles: &[Tile]| tiles.iter().filter_map(|t| Some(Tile { id: now(t.id)?, ..*t })).collect();
+        let titled = |t: &Titled| Some(Titled { tile: Tile { id: now(t.tile.id)?, ..t.tile }, outermost: now(t.outermost)?, ..*t });
+        Treemap { pixels: self.pixels.clone(), tiles: tiles(&self.tiles), folders: tiles(&self.folders), titled: self.titled.iter().filter_map(titled).collect() }
+    }
+
     pub fn tile(&self, id: NodeId) -> Option<Tile> {
         self.tiles.iter().chain(&self.folders).find(|t| t.id == id).copied()
     }

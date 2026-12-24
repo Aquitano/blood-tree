@@ -7,6 +7,7 @@
 
 mod format;
 mod icons;
+mod selection;
 mod state;
 mod theme;
 mod treemap;
@@ -15,7 +16,6 @@ mod view;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use blood_tree_engine::actions;
 use blood_tree_engine::report::Report;
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
@@ -37,23 +37,62 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    let command = |c: char| event.key == Key::Command(c);
-    match (&event.key, s.selected) {
-        _ if s.confirming.is_some() => match event.key {
+    if s.confirming.is_some() {
+        match event.key {
             Key::Enter => s.confirm_removal(),
             Key::Escape => s.confirming = None,
             _ => return false,
-        },
-        _ if command('f') => {
+        }
+        return true;
+    }
+    if s.job.is_some() || s.report.is_none() {
+        let cancels = event.key == Key::Escape && s.job.is_some();
+        if cancels {
+            s.job = None;
+        }
+        return cancels;
+    }
+    if tx.text_focused() {
+        return on_command(s, event, tx);
+    }
+    let mods = event.mods;
+    match &event.key {
+        Key::Left if mods.alt => s.zoom_back(),
+        Key::Right if mods.alt => s.zoom_forward(),
+        Key::BrowserBack => s.zoom_back(),
+        Key::BrowserForward => s.zoom_forward(),
+        Key::Up if mods.alt => s.zoom_out(),
+        Key::Backspace => s.zoom_out(),
+        Key::Enter if mods.alt => s.show_properties(),
+        Key::Delete => s.ask_to_remove(),
+        Key::Escape if s.error.is_some() => s.error = None,
+        Key::Escape => s.clear_selection(),
+        Key::ContextMenu => view::open_menu_at_cursor(s, tx),
+        Key::Function(10) if mods.shift => view::open_menu_at_cursor(s, tx),
+        Key::Command('c') => s.copy_paths(tx),
+        Key::Command('e') => s.reveal_selected(),
+        Key::Command('a') => s.select_all(),
+        // As in WizTree. No file name worth typing starts with them.
+        Key::Text(text) if text == "+" => s.zoom_to_selected(),
+        Key::Text(text) if text == "-" => s.zoom_out(),
+        Key::Text(text) => s.jump_to(text, tx),
+        _ => return on_command(s, event, tx),
+    }
+    true
+}
+
+/// Keys that work wherever the keyboard is.
+fn on_command(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    match event.key {
+        Key::Command('f') => {
             s.open_tab(Tab::Files);
             tx.focus("search", true);
         }
-        (Key::Function(5), _) => s.rescan(),
-        (Key::Command(c @ '1'..='5'), _) => s.open_tab(Tab::ALL[*c as usize - '1' as usize]),
-        (Key::Backspace, _) => s.zoom_out(),
-        (Key::Delete, Some(id)) => s.ask_to_remove(id),
-        (Key::Command('c'), Some(id)) => view::copy_path(s, id, tx),
-        (Key::Command('e'), Some(id)) => s.act(id, actions::reveal),
+        Key::Function(5) => s.rescan(),
+        Key::Command(c @ '1'..='5') => {
+            s.open_tab(Tab::ALL[c as usize - '1' as usize]);
+            s.focus_list = true;
+        }
         _ => return false,
     }
     true
@@ -91,6 +130,9 @@ fn app() -> App<State> {
             if s.replaced {
                 tx.quit();
             }
+            if std::mem::take(&mut s.focus_list) {
+                tx.focus_when_shown(s.tab.table(), false);
+            }
             changed
         }),
         on_key: Some(on_key),
@@ -120,7 +162,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blood_tree_engine::scan::ROOT;
+    use blood_tree_engine::scan::{NodeId, ROOT};
     use rune::{Env, Mods, Runtime, WheelEvent};
     use std::fs;
     use std::path::Path;
@@ -160,7 +202,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         let tree = rt.state.tree().unwrap();
-        assert_eq!(rt.state.selected.map(|id| tree.name(id)), Some("movie.mkv"));
+        assert_eq!(rt.state.selection().only().map(|id| tree.name(id)), Some("movie.mkv"));
         assert_eq!(rt.state.rows.len(), 4, "every folder above the file is open");
     }
 
@@ -205,23 +247,79 @@ mod tests {
         check("a tab", &open_tab);
     }
 
+    fn find(state: &State, name: &str) -> NodeId {
+        let tree = state.tree().unwrap();
+        tree.ids().find(|&id| id != ROOT && tree.name(id) == name).unwrap()
+    }
+
     #[test]
     fn only_items_of_a_live_scan_can_be_deleted() {
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("distro")).unwrap();
+        fs::write(dir.path().join("distro").join("ext4.vhdx"), vec![1u8; 64 << 10]).unwrap();
         fs::write(dir.path().join("a.bin"), b"abc").unwrap();
         let saved = dir.path().join("scan.btsnap");
-        let settled = |s: &mut State| settle(s, |s| s.job.is_some());
 
         let mut state = State::new();
         state.start_scan(dir.path().to_owned());
-        settled(&mut state);
+        settle(&mut state, |s| s.job.is_some());
+        assert!(!state.can_remove(find(&state, "a.bin")), "nothing goes before it is known what must stay");
+        settle(&mut state, State::is_working);
         assert!(!state.can_remove(ROOT));
-        assert!(state.can_remove(1));
+        assert!(state.can_remove(find(&state, "a.bin")));
+        assert!(!state.can_remove(find(&state, "ext4.vhdx")));
+        assert!(!state.can_remove(find(&state, "distro")), "it would take the disk inside with it");
 
         let report = state.report.clone().unwrap();
         blood_tree_engine::saved::write(&saved, |out| report.write_csv(out)).unwrap();
         state.open_saved(saved);
-        settled(&mut state);
-        assert!(!state.can_remove(1));
+        settle(&mut state, State::is_working);
+        assert!(!state.can_remove(find(&state, "a.bin")));
+    }
+
+    #[test]
+    fn deleting_takes_the_selection_and_updates_what_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, size) in [("old/inner/x.log", 3 << 20), ("old/y.log", 1 << 20), ("keep/z.log", 2 << 20), ("w.log", 1 << 10)] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![1u8; size]).unwrap();
+        }
+        let mut rt = window(dir.path());
+        let (old, inner, w) = (find(&rt.state, "old"), find(&rt.state, "inner"), find(&rt.state, "w.log"));
+        let press = |rt: &mut Runtime<State>, key, mods| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+            rt.key(KeyEvent { key, mods });
+            rt.frame(0.1);
+        };
+        let shift = Mods { shift: true, ..Mods::NONE };
+        press(&mut rt, Key::Down, Mods::NONE);
+        press(&mut rt, Key::Down, Mods::NONE);
+        press(&mut rt, Key::Right, Mods::NONE);
+        press(&mut rt, Key::Down, shift);
+        assert_eq!(rt.state.selection().sorted(), { let mut ids = [old, inner]; ids.sort(); ids });
+        assert_eq!(rt.state.selected_bytes(), 4 << 20, "the inner folder is part of the outer one");
+
+        rt.state.zoom_to(inner);
+        press(&mut rt, Key::Delete, Mods::NONE);
+        assert_eq!(rt.state.confirming.as_ref().map(|c| c.ids.clone()), Some(vec![old]));
+        press(&mut rt, Key::Escape, Mods::NONE);
+        assert!(rt.state.confirming.is_none());
+
+        // The recycle bin itself is the engine's business.
+        fs::remove_dir_all(dir.path().join("old")).unwrap();
+        let report = rt.state.report.clone().unwrap();
+        rt.state.land_removal(state::without_missing(&report, vec![old, w], Some("w.log is in use".into())));
+        rest(&mut rt);
+
+        let s = &rt.state;
+        let tree = s.tree().unwrap();
+        assert_eq!((tree.files(ROOT), tree.allocated(ROOT)), (2, tree.allocated(find(s, "keep")) + tree.allocated(find(s, "w.log"))));
+        assert_eq!(s.rows.len(), 3);
+        assert_eq!(s.match_keys.len(), 2);
+        assert_eq!(s.map.root, ROOT, "the folder it showed is gone");
+        assert!(s.selection().is_empty() && s.map.drawn.tile(find(s, "z.log")).is_some());
+        assert_eq!(s.selection().current(), Some(find(s, "keep")), "the keyboard goes on from the next row");
+        assert_eq!(s.error.as_deref(), Some("w.log is in use"));
     }
 }

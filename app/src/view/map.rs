@@ -1,8 +1,10 @@
 //! The treemap and its header.
 
+use std::path::Path;
+
 use blood_tree_engine::kind::Kind;
 use blood_tree_engine::scan::{NodeId, ROOT, Tree};
-use rune::{Color, El, PopupMenu, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Mods, PopupMenu, Tx, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::format::bytes;
@@ -12,11 +14,25 @@ use crate::{icons, theme};
 
 const FILE_LABEL_MIN: (f32, f32) = (72.0, 34.0);
 const MAX_FILE_LABELS: usize = 80;
+const MAX_OUTLINES: usize = 500;
 
 pub fn header(s: &State, k: &Kit) -> El {
     let Some(tree) = s.tree() else { return el() };
     let mut trail: Vec<NodeId> = std::iter::successors(Some(s.map.root), |&at| tree.parent(at)).collect();
     trail.reverse();
+    let can_go_up = s.map.root != ROOT;
+    let mut up = row()
+        .key("up")
+        .role("button")
+        .label("Up one folder")
+        .help("Up one folder (Backspace)")
+        .size(24.0, 24.0)
+        .center()
+        .radius(k.radius.sm)
+        .child(icon(&icons::UP, 14.0).color(if can_go_up { k.c.icon_base } else { k.c.icon_faint }));
+    if can_go_up {
+        up = up.hover(k.c.hover).on_press(State::zoom_out);
+    }
     let mut path = row().key("crumbs").shrink().items_center();
     for (i, &id) in trail.iter().enumerate() {
         let current = i + 1 == trail.len();
@@ -24,7 +40,7 @@ pub fn header(s: &State, k: &Kit) -> El {
             path = path.child(text("\u{203A}").font(k.ty.ui).color(k.c.text_faint).px(3.0));
         }
         path = path.child(
-            text(tree.name(id))
+            text(short_name(tree, id))
                 .key(format!("crumb-{id}"))
                 .role("button")
                 .font(if current { k.ty.ui_medium } else { k.ty.ui })
@@ -37,7 +53,7 @@ pub fn header(s: &State, k: &Kit) -> El {
         ColorBy::Type => "Colour by type",
         ColorBy::Age => "Colour by age",
     };
-    row().key("map-header").w_full().h(super::HEADER).px(super::EDGE).gap(10.0).items_center().child(path).child(spacer()).child(legend(s, k)).child(
+    row().key("map-header").w_full().h(super::HEADER).pl(4.0).pr(super::EDGE).gap(10.0).items_center().child(row().shrink().gap(4.0).items_center().child(up).child(path)).child(spacer()).child(legend(s, k)).child(
         row()
             .key("color-by")
             .role("button")
@@ -56,6 +72,12 @@ pub fn header(s: &State, k: &Kit) -> El {
             .child(text(colors).font(k.ty.small).color(k.c.text_muted))
             .child(icon(&icons::DOWN, 11.0).color(k.c.icon_muted)),
     )
+}
+
+/// The name alone also for the folder that was scanned, whose full path is in the top bar.
+fn short_name(tree: &Tree, id: NodeId) -> &str {
+    let name = tree.name(id);
+    Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name)
 }
 
 /// What the largest areas of colour in the map mean.
@@ -101,17 +123,20 @@ pub fn map(s: &State, k: &Kit) -> El {
         .press_on_down()
         .on_press(|s: &mut State, tx: &mut Tx| {
             if let Some(id) = s.map.hovered {
-                s.reveal(id, tx);
+                s.press_tile(id, tx.mods(), tx);
             }
         })
-        .on_double_press(|s: &mut State| {
-            if let Some(id) = s.map.hovered {
-                zoom_one_level(s, id);
+        .on_double_press(|s: &mut State, tx: &mut Tx| {
+            if let Some(id) = s.map.hovered.filter(|_| tx.mods() == Mods::NONE) {
+                s.zoom_to(id);
             }
         })
         .on_secondary_press(|s: &mut State, at, tx| {
             if let Some(id) = s.map.hovered {
-                super::open_item_menu(s, id, at, tx);
+                if !s.selection().contains(id) {
+                    s.press_tile(id, Mods::NONE, tx);
+                }
+                super::open_item_menu(s, at, tx);
             }
         });
 
@@ -147,8 +172,10 @@ pub fn map(s: &State, k: &Kit) -> El {
         );
     }
     let outline = |t: Tile, width: f32| el().absolute(t.x, t.y).size(t.w, t.h).border(width, k.c.text_base);
-    if let Some(tile) = s.selected.filter(|&id| id != ROOT).and_then(|id| drawn.tile(id)) {
-        map = map.child(outline(tile, 2.0));
+    let selection = s.selection();
+    if !selection.is_empty() {
+        let selected = drawn.folders.iter().skip(1).chain(&drawn.tiles).filter(|t| selection.contains(t.id));
+        map = map.children(selected.take(MAX_OUTLINES).map(|t| outline(*t, 2.0)));
     }
     map.child(el().key("hover-outline").absolute(0.0, 0.0).size(0.0, 0.0).border(1.0, k.c.text_base).live_rect(&s.map.outline))
 }
@@ -165,14 +192,4 @@ fn chain(tree: &Tree, titled: &Titled) -> String {
     }
     names.reverse();
     names.join(" \u{203A} ")
-}
-
-/// Steps into the folder directly below the current one that holds `id`.
-fn zoom_one_level(s: &mut State, id: NodeId) {
-    let Some(tree) = s.tree() else { return };
-    let root = s.map.root;
-    let next = std::iter::successors(Some(id), |&at| tree.parent(at)).find(|&at| tree.parent(at) == Some(root));
-    if let Some(next) = next.filter(|&n| tree.is_dir(n)) {
-        s.zoom_to(next);
-    }
 }
