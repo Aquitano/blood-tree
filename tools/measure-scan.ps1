@@ -1,8 +1,9 @@
 # Times a scan of a whole drive and how long other programs wait to write to it meanwhile.
 # Run it once in a normal terminal and once as administrator, because the two read the drive differently.
-param([string]$Drive = 'C:\', [string]$Bt = "$PSScriptRoot\..\target\release\bt.exe")
+# `ProbeFolder` has to be on the drive that is scanned.
+param([string]$Drive = 'C:\', [string]$ProbeFolder = $env:TEMP, [string]$Bt = "$PSScriptRoot\..\target\release\bt.exe")
 
-$probe = Join-Path $env:TEMP 'blood-tree-probe.txt'
+$probe = Join-Path $ProbeFolder "blood-tree-probe-$([guid]::NewGuid()).txt"
 $start = [Diagnostics.ProcessStartInfo]::new($Bt)
 $Drive, '-n', '1' | ForEach-Object { $start.ArgumentList.Add($_) }
 $start.RedirectStandardOutput = $true
