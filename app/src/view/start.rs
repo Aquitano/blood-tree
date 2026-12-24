@@ -75,7 +75,7 @@ fn place(label: &'static str, path: PathBuf, index: usize, k: &Kit) -> El {
         .child(el().w(20.0).center().child(icon(&icons::FOLDER, 16.0).color(k.c.icon_muted)))
         .child(text(label).w(210.0).font(k.ty.ui).color(k.c.text_base))
         .child(text(path.display().to_string()).font(k.ty.small).color(k.c.text_muted).truncate_middle())
-        .on_press(move |s: &mut State| s.start_scan(path.clone()))
+        .on_press(move |s: &mut State| s.scan_picked(path.clone()))
 }
 
 fn drive(v: &Volume, index: usize, k: &Kit) -> El {
@@ -100,7 +100,7 @@ fn drive(v: &Volume, index: usize, k: &Kit) -> El {
         .gap(12.0)
         .items_center()
         .hover(k.c.hover)
-        .on_press(move |s: &mut State| s.start_scan(root.clone()))
+        .on_press(move |s: &mut State| s.scan_picked(root.clone()))
         .child(el().w(20.0).center().child(icon(&icons::DRIVE, 16.0).color(k.c.icon_muted)))
         .child(
             row()

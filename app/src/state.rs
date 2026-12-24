@@ -331,6 +331,8 @@ pub struct State {
     /// A scan during a removal could still count what is on its way out.
     rescans_after_removal: bool,
     pub confirming: Option<Confirm>,
+    /// A drive waiting for the user to choose between the fast and the normal scan.
+    pub choosing: Option<PathBuf>,
     returning: Option<Place>,
 
     sort: (SortBy, SortDir),
@@ -391,6 +393,7 @@ impl State {
             leaving: Vec::new(),
             rescans_after_removal: false,
             confirming: None,
+            choosing: None,
             returning: None,
             sort: (SortBy::Allocated, SortDir::Descending),
             expanded: HashSet::new(),
@@ -456,6 +459,26 @@ impl State {
     }
 
     // Scanning
+
+    /// Scans what the user picked, and asks first where an administrator would get a much faster scan.
+    pub fn scan_picked(&mut self, root: PathBuf) {
+        if !self.elevated && self.volumes.iter().any(|v| v.is_faster_as_admin && v.root == root) {
+            self.choosing = Some(root);
+            self.focus = Some(FAST_BUTTON);
+        } else {
+            self.start_scan(root);
+        }
+    }
+
+    pub fn scan_fast(&mut self) {
+        let Some(root) = self.choosing.take() else { return };
+        self.elevate(Some(root));
+    }
+
+    pub fn scan_normally(&mut self) {
+        let Some(root) = self.choosing.take() else { return };
+        self.start_scan(root);
+    }
 
     pub fn start_scan(&mut self, root: PathBuf) {
         let path = root.clone();
@@ -1253,9 +1276,9 @@ impl State {
         cfg!(windows) && !self.elevated
     }
 
-    /// Asks the system to start blood-tree again as administrator, on the drive that is open.
-    pub fn elevate(&self) {
-        let root = self.tree().map(|t| OsString::from(t.name(ROOT)));
+    /// Asks the system to start blood-tree again as administrator, which then scans `root`.
+    pub fn elevate(&self, root: Option<PathBuf>) {
+        let root = root.map(OsString::from);
         self.spawn(move || Outcome::Elevated(elevation::relaunch_elevated(root.as_slice())));
     }
 
@@ -1413,6 +1436,9 @@ impl State {
         self.redraw_map();
     }
 }
+
+/// The key of the button that starts the fast scan.
+pub const FAST_BUTTON: &str = "scan-fast";
 
 /// The key of the button that deletes.
 pub const CONFIRM_BUTTON: &str = "confirm-remove";

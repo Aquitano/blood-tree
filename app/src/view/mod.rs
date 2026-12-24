@@ -12,7 +12,7 @@ use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, M
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::format::{bytes, counted};
-use crate::state::{BIN, CONFIRM_BUTTON, Job, State, Tab};
+use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, State, Tab};
 use crate::{icons, theme};
 
 const TOP_BAR: f32 = 44.0;
@@ -32,6 +32,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (None, None) => start::view(s, &k),
     };
     confirm_dialog(s, &k, &mut layer);
+    speed_dialog(s, &k, &mut layer);
     let root = col()
         .w_full()
         .h_full()
@@ -54,7 +55,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_drop_files(|s: &mut State, paths, _| {
             if let Some(folder) = paths.iter().find(|p| p.is_dir()) {
-                s.start_scan(folder.clone());
+                s.scan_picked(folder.clone());
             }
         })
         .child(body);
@@ -229,7 +230,7 @@ fn open_more(s: &mut State, tx: &mut Tx) {
         Some("open") => pick_file(tx, State::open_saved),
         Some("save") => save_as(tx, format!("{name}.btsnap"), State::save_snapshot),
         Some("csv") => save_as(tx, format!("{name}.csv"), State::export_csv),
-        Some("elevate") => s.elevate(),
+        Some("elevate") => s.elevate(s.tree().map(|t| t.path(ROOT))),
         _ => {}
     });
 }
@@ -265,7 +266,7 @@ fn open_places(s: &mut State, tx: &mut Tx) {
         Some(index) => {
             let root = index.parse().ok().and_then(|i: usize| s.volumes.get(i)).map(|v| v.root.clone());
             if let Some(root) = root {
-                s.start_scan(root);
+                s.scan_picked(root);
             }
         }
         None => {}
@@ -273,7 +274,7 @@ fn open_places(s: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn choose_folder(_: &mut State, tx: &mut Tx) {
-    tx.open_folder(FileDialogOptions::default(), |s: &mut State, answer, _: &mut Tx| picked_path(s, answer, State::start_scan));
+    tx.open_folder(FileDialogOptions::default(), |s: &mut State, answer, _: &mut Tx| picked_path(s, answer, State::scan_picked));
 }
 
 fn tabs(s: &State, k: &Kit) -> El {
@@ -409,7 +410,7 @@ pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
         (Some("locate"), Some(id)) => s.reveal(id, tx),
         (Some("scan"), Some(id)) => {
             if let Some(path) = s.tree().map(|t| t.path(id)) {
-                s.start_scan(path);
+                s.scan_picked(path);
             }
         }
         (Some("same"), Some(id)) => {
@@ -425,6 +426,42 @@ pub fn open_menu_at_cursor(s: &mut State, tx: &mut Tx) {
     if let Some(key) = s.cursor_key() {
         open_item_menu(s, format!("{}/{key}", s.tab.table()), tx);
     }
+}
+
+fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(root) = &s.choosing else { return };
+    let drive = root.display().to_string();
+    let drive = drive.trim_end_matches('\\');
+    let line = |line: String| text(line).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let body = col()
+        .key("speed-body")
+        .gap(10.0)
+        .child(line(format!("The fast scan reads the file table of {drive} in one go and takes seconds. Windows only allows that for administrators, so it will ask you first.")))
+        .child(line("The normal scan opens every folder one by one. That can take minutes and slow down other programs meanwhile.".to_owned()))
+        .child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .gap(8.0)
+                .child(spacer())
+                .child(Button::new("Normal scan").on_press(State::scan_normally).build(k).key("scan-normal"))
+                .child(
+                    Button::new("Fast scan (administrator)")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| s.scan_fast())
+                        .build(k)
+                        .key(FAST_BUTTON),
+                ),
+        );
+    Dialog::new("speed", format!("How should {drive} be scanned?"))
+        .open(true)
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .click_outside(true)
+        .on_close(|s: &mut State| s.choosing = None)
+        .child(body)
+        .build(k, layer);
 }
 
 fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {

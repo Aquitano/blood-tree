@@ -3,11 +3,11 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use blood_tree_engine::report::Report;
-use blood_tree_engine::scan::{ScanError, ScanOptions, Tree};
+use blood_tree_engine::scan::{Method, ScanError, ScanOptions, Tree};
 use blood_tree_engine::saved;
 use blood_tree_engine::snapshot::Snapshot;
 use indicatif::{HumanCount, ProgressBar, ProgressFinish, ProgressStyle};
@@ -46,6 +46,7 @@ pub fn load(file: &Path) -> Result<Snapshot> {
 fn scan(path: &Path, options: &Options) -> Result<Report> {
     let spinner = spinner(format!("Scanning {}", path.display()));
     let scan_options = ScanOptions { threads: options.threads, exclude: options.exclude.clone(), ..ScanOptions::default() };
+    let started = Instant::now();
     let report = Report::scan_with(path, &scan_options, |p| {
         spinner.set_message(format!(
             "Scanning {}: {} files, {} on disk",
@@ -55,6 +56,11 @@ fn scan(path: &Path, options: &Options) -> Result<Report> {
         ));
         true
     });
+    drop(spinner);
+    let is_slow_drive = cfg!(windows) && path.parent().is_none() && started.elapsed() > Duration::from_secs(10);
+    if is_slow_drive && report.as_ref().is_ok_and(|r| r.tree.method() == Method::Walk) {
+        anstream::eprintln!("A terminal with administrator rights scans a whole NTFS drive much faster.");
+    }
     report.map_err(|error| match error {
         ScanError::Unreadable(_) if !path.exists() => anyhow!("{} does not exist", path.display()),
         ScanError::Unreadable(_) if path.is_file() => anyhow!("{} is a file. To read a snapshot or CSV, use --from", path.display()),

@@ -11,6 +11,8 @@ pub struct Volume {
     pub total: u64,
     pub free: u64,
     pub kind: VolumeKind,
+    /// An administrator could scan this volume much faster, by reading its file table.
+    pub is_faster_as_admin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +103,7 @@ mod platform {
             total: 0,
             free: 0,
             kind: VolumeKind::Network,
+            is_faster_as_admin: false,
         })
     }
 
@@ -108,7 +111,7 @@ mod platform {
         let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
         let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return false };
         // Asking for no access works without administrator rights.
-        let Ok(drive) = File::options().access_mode(0).open(format!(r"\\.\{}:", letter as char)) else { return false };
+        let Ok(drive) = File::options().access_mode(0).open(volume(letter)) else { return false };
         let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, ..Default::default() };
         let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
         let mut written = 0;
@@ -126,6 +129,10 @@ mod platform {
             )
         };
         answered != 0 && answer.IncursSeekPenalty
+    }
+
+    fn volume(letter: u8) -> String {
+        format!(r"\\.\{}:", letter as char)
     }
 
     fn root(letter: u8) -> PathBuf {
@@ -162,10 +169,13 @@ mod platform {
             (kind, answered)
         };
         // A mapped drive whose server is gone stays in the list; an empty reader does not.
+        let file_system = text(&file_system);
+        let is_locked = || File::open(volume(letter)).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         (answered || kind == VolumeKind::Network).then(|| Volume {
+            is_faster_as_admin: file_system == "NTFS" && kind != VolumeKind::Network && is_locked(),
             root: root(letter),
             label: text(&label),
-            file_system: text(&file_system),
+            file_system,
             total,
             free,
             kind,
@@ -272,7 +282,7 @@ mod platform {
 
     fn describe(mount: &Mount, total: u64, free: u64) -> Volume {
         let label = mount.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        Volume { root: mount.root.clone(), label, file_system: mount.file_system.clone(), total, free, kind: mount.kind }
+        Volume { root: mount.root.clone(), label, file_system: mount.file_system.clone(), total, free, kind: mount.kind, is_faster_as_admin: false }
     }
 }
 
@@ -318,7 +328,7 @@ mod platform {
         };
         let label = root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let block = u64::from(mount.f_bsize);
-        Some(Volume { root, label, file_system, total: mount.f_blocks * block, free: mount.f_bavail * block, kind })
+        Some(Volume { root, label, file_system, total: mount.f_blocks * block, free: mount.f_bavail * block, kind, is_faster_as_admin: false })
     }
 
     fn c_text(field: &[c_char]) -> &[u8] {
@@ -351,6 +361,7 @@ mod tests {
             total: 0,
             free: 0,
             kind: VolumeKind::Network,
+            is_faster_as_admin: false,
         };
         let hang = |_: &&'static str| {
             std::thread::sleep(std::time::Duration::from_secs(30));

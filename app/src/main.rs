@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use blood_tree_engine::report::Report;
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
-use state::{CONFIRM_BUTTON, State, Tab};
+use state::{CONFIRM_BUTTON, FAST_BUTTON, State, Tab};
 
 const SANS: &str = if cfg!(windows) { "Segoe UI Variable Text, Segoe UI" } else { "system-ui, Inter" };
 
@@ -37,6 +37,15 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.choosing.is_some() {
+        match event.key {
+            Key::Enter if tx.focused() == Some(FAST_BUTTON) => s.scan_fast(),
+            Key::Enter if tx.focused() == Some("scan-normal") => s.scan_normally(),
+            Key::Enter | Key::Escape => s.choosing = None,
+            _ => return false,
+        }
+        return true;
+    }
     if s.confirming.is_some() {
         match event.key {
             Key::Enter if tx.focused() == Some(CONFIRM_BUTTON) => s.confirm_removal(),
@@ -137,7 +146,7 @@ fn app() -> App<State> {
                 tx.scroll_into_view_in(Tab::Files.table(), first.as_str());
             }
             if let Some(key) = s.focus.take() {
-                let is_button = key == CONFIRM_BUTTON;
+                let is_button = [CONFIRM_BUTTON, FAST_BUTTON].contains(&key);
                 tx.focus_when_shown(key, is_button);
                 if let Some(row) = s.cursor_key().filter(|_| !is_button) {
                     tx.scroll_into_view_in(key, row);
@@ -147,6 +156,7 @@ fn app() -> App<State> {
         }),
         on_key: Some(on_key),
         scenes: &[
+            ("speed", |s| s.choosing = Some(PathBuf::from(r"C:\"))),
             ("folders", scanned),
             ("files", |s| scanned_tab(s, Tab::Files)),
             ("types", |s| scanned_tab(s, Tab::Types)),
@@ -172,6 +182,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blood_tree_engine::volumes::{Volume, VolumeKind};
     use blood_tree_engine::scan::{NodeId, ROOT};
     use rune::{Env, Mods, Runtime, WheelEvent};
     use std::fs;
@@ -373,5 +384,31 @@ mod tests {
         fs::remove_file(report.tree.path(gone)).unwrap();
         state.land_removal(state::without_missing(&report, vec![gone]));
         assert!(state.duplicates.rows.is_empty() && state.selection().is_empty());
+    }
+
+    #[test]
+    fn a_drive_that_is_faster_for_an_administrator_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let volume = |is_faster_as_admin| Volume {
+            root: root.clone(),
+            label: String::new(),
+            file_system: "NTFS".to_owned(),
+            total: 1,
+            free: 0,
+            kind: VolumeKind::Fixed,
+            is_faster_as_admin,
+        };
+        let mut state = State::new();
+        state.volumes = vec![volume(true)];
+        state.scan_picked(root.clone());
+        assert!(state.choosing.is_some() && state.job.is_none());
+        state.scan_normally();
+        assert!(state.choosing.is_none() && state.job.is_some());
+
+        let mut state = State::new();
+        state.volumes = vec![volume(false)];
+        state.scan_picked(root.clone());
+        assert!(state.choosing.is_none() && state.job.is_some());
     }
 }
