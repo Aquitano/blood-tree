@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use blood_tree_engine::volumes::{Volume, VolumeKind};
-use rune::{El, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Button, Kit};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{Button, Kit, ScrollBar};
 
 use crate::format::bytes;
 use crate::state::State;
@@ -45,13 +45,20 @@ pub fn view(s: &State, k: &Kit) -> El {
             .items_center()
             .child(Button::new("Choose folder...").on_press(super::choose_folder).build(k).key("choose"))
             .child(Button::new("Open a saved scan...").on_press(|_: &mut State, tx: &mut Tx| super::pick_file(tx, State::open_saved)).build(k).key("open-saved"))
-            .child(text("or drop a folder here").font(k.ty.ui).color(k.c.text_muted))
-            .child(spacer()),
+            .children(s.takes_drops().then(|| text("or drop a folder here").font(k.ty.ui).color(k.c.text_muted)))
+            .child(spacer())
+            .child(super::more_button(k)),
     );
     if let Some(error) = &s.error {
         page = page.child(text(error.clone()).font(k.ty.ui).color(k.c.danger.fg).pt(10.0));
     }
-    col().w_full().h_full().pt(64.0).items_center().child(page)
+    col()
+        .key("start-page")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(theme::scroll_bar(k))
+        .child(col().w_full().shrink_by(0.0).pt(64.0).pb(24.0).items_center().child(page))
 }
 
 fn places() -> Vec<(&'static str, PathBuf)> {

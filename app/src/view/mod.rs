@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::ROOT;
 use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, Menu, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, Menu, TextInput};
 
 use crate::format::{bytes, counted};
-use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, State, Tab};
+use crate::settings::{DIVIDER_RANGE, FastScan, Theme};
+use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, NORMAL_BUTTON, State, Tab};
 use crate::{icons, theme};
 
 const TOP_BAR: f32 = 44.0;
@@ -20,10 +21,12 @@ const HEADER: f32 = 32.0;
 const STATUS: f32 = 26.0;
 const EDGE: f32 = 10.0;
 
+const FILE_MANAGER: &str = if cfg!(windows) { "Explorer" } else if cfg!(target_os = "macos") { "Finder" } else { "file manager" };
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // As in Explorer, a click on a button leaves the keyboard in the list.
     cx.keyboard_focus_only();
-    let dark = cx.system_dark();
+    let dark = s.settings.theme.is_dark(cx.system_dark());
     let k = theme::kit(dark);
     let mut layer = Vec::new();
     let body = match (&s.job, &s.report) {
@@ -40,6 +43,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
         menu.build(&k, &mut layer);
     }
+    keys_dialog(s, &k, &mut layer);
     let root = col()
         .w_full()
         .h_full()
@@ -55,17 +59,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             true
         })
-        // The map is painted for one theme, so a theme change has to reach the worker.
-        .on_layout(move |s: &mut State, [_, _, w, _]| {
-            s.set_widths(w, s.split);
-            s.set_dark(dark);
-        })
+        .on_layout(|s: &mut State, [_, _, w, _]| s.set_widths(w, s.settings.divider))
         .on_drop_files(|s: &mut State, paths, _| {
             if let Some(folder) = paths.iter().find(|p| p.is_dir()) {
                 s.scan_picked(folder.clone());
             }
         })
-        .child(body);
+        .child(body)
+        // The map is painted for one theme. The new key mounts this again when the theme changes.
+        .child(el().key(if dark { "dark" } else { "light" }).absolute(0.0, 0.0).size(0.0, 0.0).on_mount(move |s: &mut State, _| s.set_dark(dark)));
     rune_kit::root(root, layer)
 }
 
@@ -83,8 +85,8 @@ fn results(s: &State, k: &Kit) -> El {
         Tab::CleanUp => lists::cleanup(s, k),
         Tab::Changes => lists::changes(s, k),
     };
-    let left = col().key("lists").grow(s.split).min_w(320.0).h_full().on_key_preview(list_key).child(tabs(s, k)).child(line(k)).child(list);
-    let right = col().key("map-side").grow(1.0 - s.split).min_w(240.0).h_full().child(map::header(s, k)).child(line(k)).child(map::map(s, k));
+    let left = col().key("lists").grow(s.settings.divider).min_w(320.0).h_full().on_key_preview(list_key).child(tabs(s, k)).child(line(k)).child(list);
+    let right = col().key("map-side").grow(1.0 - s.settings.divider).min_w(240.0).h_full().child(map::header(s, k)).child(line(k)).child(map::map(s, k));
     let divider = el()
         .key("divider")
         .w(7.0)
@@ -94,11 +96,11 @@ fn results(s: &State, k: &Kit) -> El {
         .child(el().w(1.0).h_full().fill(theme::rule(k)))
         .on_drag(|s: &mut State, drag, _| {
             if drag.phase == Phase::Down {
-                drag.data = s.split;
+                drag.data = s.settings.divider;
             }
             // The map hears of the pointer during the drag, but not that it left.
             s.point_at(None);
-            s.set_widths(s.width, (drag.data + drag.dx / s.width.max(1.0)).clamp(0.25, 0.75));
+            s.set_widths(s.width, (drag.data + drag.dx / s.width.max(1.0)).clamp(*DIVIDER_RANGE.start(), *DIVIDER_RANGE.end()));
         });
     col()
         .w_full()
@@ -123,7 +125,7 @@ fn top_bar(s: &State, k: &Kit) -> El {
     let Some(tree) = s.tree() else { return el() };
     let root = tree.name(ROOT);
     let used = tree.allocated(ROOT);
-    let volume = s.volumes.iter().find(|v| v.root.to_str() == Some(root));
+    let volume = s.volume();
     let mut place = row()
         .key("place")
         .role("button")
@@ -137,7 +139,7 @@ fn top_bar(s: &State, k: &Kit) -> El {
         .items_center()
         .hover(k.c.hover)
         .on_press(open_places)
-        .child(icon(&icons::DRIVE, 16.0).color(k.c.icon_muted))
+        .child(icon(if volume.is_some() { &icons::DRIVE } else { &icons::FOLDER }, 16.0).color(k.c.icon_muted))
         .child(text(volume.map_or_else(|| root.to_owned(), start::name)).font(k.ty.ui_medium).color(k.c.text_base).max_w(280.0).truncate_middle());
     if let Some(v) = volume {
         let filled = (v.total - v.free) as f32 / v.total.max(1) as f32;
@@ -189,19 +191,7 @@ fn top_bar(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("rescan"),
         )
-        .child(
-            row()
-                .key("more")
-                .role("button")
-                .label("More")
-                .focusable(true)
-                .size(30.0, 30.0)
-                .center()
-                .radius(k.radius.sm)
-                .hover(k.c.hover)
-                .on_press(open_more)
-                .child(icon(&icons::MORE, 16.0).color(k.c.icon_muted)),
-        )
+        .child(more_button(k))
         .child(spacer())
         .child(search.build(k).key("search"))
 }
@@ -220,24 +210,72 @@ fn search_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Everything about the scan as a whole that is needed less often.
+pub(super) fn more_button(k: &Kit) -> El {
+    row()
+        .key("more")
+        .role("button")
+        .label("More")
+        .focusable(true)
+        .size(30.0, 30.0)
+        .center()
+        .radius(k.radius.sm)
+        .hover(k.c.hover)
+        .on_press(open_more)
+        .child(icon(&icons::MORE, 16.0).color(k.c.icon_muted))
+}
+
+/// What is needed less often: files with scans, the settings and help.
 fn open_more(s: &mut State, tx: &mut Tx) {
-    let mut menu = PopupMenu::new()
-        .item(PopupItem::new("compare", "Compare with an earlier scan..."))
-        .item(PopupItem::new("save", "Save this scan..."))
-        .item(PopupItem::new("open", "Open a saved scan or WizTree CSV..."))
-        .separator()
-        .item(PopupItem::new("csv", "Export as CSV..."));
-    if s.can_elevate() {
-        menu = menu.separator().item(PopupItem::new("elevate", "Restart as administrator..."));
+    let choices = |options: [(&'static str, &'static str, bool); 3]| {
+        PopupMenu::new().items(options.map(|(id, title, is_on)| PopupItem::new(id, title).checked(is_on)))
+    };
+    let mut menu = PopupMenu::new();
+    if s.report.is_some() {
+        menu = menu
+            .item(PopupItem::new("compare", "Compare with an earlier scan..."))
+            .item(PopupItem::new("save", "Save this scan..."))
+            .item(PopupItem::new("open", "Open a saved scan or WizTree CSV..."))
+            .item(PopupItem::new("csv", "Export as CSV..."))
+            .separator();
     }
+    let theme = s.settings.theme;
+    menu = menu.submenu(
+        "Theme",
+        choices([("system", "Same as system", theme == Theme::System), ("light", "Light", theme == Theme::Light), ("dark", "Dark", theme == Theme::Dark)]),
+    );
+    if cfg!(windows) {
+        let fast = s.settings.fast_scan;
+        menu = menu.submenu(
+            "Scan drives as administrator",
+            choices([("ask", "Ask each time", fast == FastScan::Ask), ("always", "Always", fast == FastScan::Always), ("never", "Never", fast == FastScan::Never)]),
+        );
+    }
+    if s.can_elevate() {
+        menu = menu.item(PopupItem::new("elevate", "Restart as administrator..."));
+    }
+    let mut keys = PopupItem::new("keys", "Keys and mouse");
+    if let Ok(shortcut) = "f1".parse() {
+        keys = keys.key_equivalent(shortcut);
+    }
+    menu = menu.separator().item(keys);
+    let set_theme = |s: &mut State, tx: &mut Tx, theme: Theme| {
+        s.set_theme(theme);
+        tx.set_color_scheme(theme.scheme());
+    };
     let name = s.tree().map(saved::file_stem).unwrap_or_default();
     tx.popup_menu(menu, "more", move |s: &mut State, picked, tx| match picked {
         Some("compare") => pick_file(tx, State::compare_with),
         Some("open") => pick_file(tx, State::open_saved),
         Some("save") => save_as(tx, format!("{name}.btsnap"), State::save_snapshot),
         Some("csv") => save_as(tx, format!("{name}.csv"), State::export_csv),
-        Some("elevate") => s.elevate(s.tree().map(|t| t.path(ROOT))),
+        Some("system") => set_theme(s, tx, Theme::System),
+        Some("light") => set_theme(s, tx, Theme::Light),
+        Some("dark") => set_theme(s, tx, Theme::Dark),
+        Some("ask") => s.set_fast_scan(FastScan::Ask),
+        Some("always") => s.set_fast_scan(FastScan::Always),
+        Some("never") => s.set_fast_scan(FastScan::Never),
+        Some("elevate") => s.elevate(s.tree().map(|t| t.path(ROOT)), None),
+        Some("keys") => s.shows_keys = true,
         _ => {}
     });
 }
@@ -384,10 +422,9 @@ pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
             Err(_) => item,
         }
     };
-    let file_manager = if cfg!(windows) { "Explorer" } else if cfg!(target_os = "macos") { "Finder" } else { "file manager" };
     let mut menu = PopupMenu::new()
         .item(item("open", several("Open", "Open # items"), "enter"))
-        .item(item("reveal", format!("Show in {file_manager}"), "mod+e"));
+        .item(item("reveal", format!("Show in {FILE_MANAGER}"), "mod+e"));
     if let Some(id) = selection.only() {
         menu = menu.item(PopupItem::new("terminal", "Open terminal here")).separator();
         if tree.is_dir(id) {
@@ -436,25 +473,37 @@ pub fn open_menu_at_cursor(s: &mut State, tx: &mut Tx) {
 }
 
 fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some(root) = &s.choosing else { return };
-    let drive = root.display().to_string();
+    let Some(choice) = &s.choosing else { return };
+    let drive = choice.root.display().to_string();
     let drive = drive.trim_end_matches('\\');
-    let line = |line: String| text(line).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let line = |line: &'static str| text(line).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let (fast, normal) = if choice.is_declined { ("Try again", ButtonVariant::Contrast) } else { ("Fast scan as administrator", ButtonVariant::default()) };
     let body = col()
         .key("speed-body")
         .gap(10.0)
-        .child(line(format!("The fast scan reads the file table of {drive} in one go and takes seconds. Windows only allows that for administrators, so it will ask you first.")))
-        .child(line("The normal scan opens every folder one by one. That can take minutes and slow down other programs meanwhile.".to_owned()))
+        .child(line(if choice.is_declined {
+            "The fast scan did not start, because administrator rights were declined."
+        } else {
+            "The fast scan takes seconds, but Windows allows it only for administrators and will ask you first."
+        }))
+        .child(line("The normal scan opens every folder, which can take minutes and slow other programs down."))
+        .child(
+            Checkbox::new(choice.is_remembered)
+                .label("Remember my choice")
+                .on_toggle(|s: &mut State| s.choosing.iter_mut().for_each(|choice| choice.is_remembered = !choice.is_remembered))
+                .build(k)
+                .key("remember"),
+        )
         .child(
             row()
                 .w_full()
                 .pt(6.0)
                 .gap(8.0)
                 .child(spacer())
-                .child(Button::new("Normal scan").on_press(State::scan_normally).build(k).key("scan-normal"))
+                .child(Button::new("Normal scan").variant(normal).on_press(State::scan_normally).build(k).key(NORMAL_BUTTON))
                 .child(
-                    Button::new("Fast scan (administrator)")
-                        .variant(ButtonVariant::Contrast)
+                    Button::new(fast)
+                        .variant(if choice.is_declined { ButtonVariant::default() } else { ButtonVariant::Contrast })
                         .on_press(|s: &mut State| s.scan_fast())
                         .build(k)
                         .key(FAST_BUTTON),
@@ -467,6 +516,42 @@ fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .body_padded(true)
         .click_outside(true)
         .on_close(|s: &mut State| s.choosing = None)
+        .child(body)
+        .build(k, layer);
+}
+
+fn keys_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    if !s.shows_keys {
+        return;
+    }
+    let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let keys = [
+        ("Enter, double-click".to_owned(), "Open the file or folder".to_owned()),
+        ("Double-click in the map".to_owned(), "Show only that folder in the map".to_owned()),
+        ("Backspace".to_owned(), "Go one folder up in the map".to_owned()),
+        ("Alt+Left, Alt+Right".to_owned(), "Go back and forward in the map".to_owned()),
+        (format!("{ctrl}+click, Shift+click"), "Select several".to_owned()),
+        (format!("{ctrl}+A"), "Select everything in the folder".to_owned()),
+        ("Left, Right".to_owned(), "Close and open a folder in the list".to_owned()),
+        ("Letters".to_owned(), "Jump to a name".to_owned()),
+        (format!("{ctrl}+F"), "Search all files".to_owned()),
+        (format!("{ctrl}+1 to {ctrl}+5"), "Switch between the tabs".to_owned()),
+        (format!("{ctrl}+C"), "Copy the paths".to_owned()),
+        (format!("{ctrl}+E"), format!("Show in {FILE_MANAGER}")),
+        ("Alt+Enter".to_owned(), "Show the properties".to_owned()),
+        ("Delete".to_owned(), format!("Move to the {BIN}, after asking")),
+        ("F5".to_owned(), "Scan again".to_owned()),
+    ];
+    let body = col().key("keys-body").gap(5.0).children(keys.map(|(key, action)| {
+        row().w_full().child(text(key).w(170.0).font(k.ty.ui).color(k.c.text_base)).child(text(action).font(k.ty.ui).color(k.c.text_muted))
+    }));
+    Dialog::new("keys", "Keys and mouse")
+        .open(true)
+        .width(440.0)
+        .fit()
+        .body_padded(true)
+        .click_outside(true)
+        .on_close(|s: &mut State| s.shows_keys = false)
         .child(body)
         .build(k, layer);
 }

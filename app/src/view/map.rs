@@ -4,7 +4,7 @@ use std::path::Path;
 
 use blood_tree_engine::kind::Kind;
 use blood_tree_engine::scan::{NodeId, ROOT, Tree};
-use rune::{Color, El, Mods, PopupMenu, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Mods, PopupItem, PopupMenu, Tx, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::format::bytes;
@@ -51,7 +51,7 @@ pub fn header(s: &State, k: &Kit) -> El {
                 .on_press(move |s: &mut State| s.zoom_to(id)),
         );
     }
-    let colors = match s.map.color_by {
+    let colors = match s.settings.color_by {
         ColorBy::Type => "Colour by type",
         ColorBy::Age => "Colour by age",
     };
@@ -63,11 +63,17 @@ pub fn header(s: &State, k: &Kit) -> El {
             .gap(4.0)
             .items_center()
             .on_press(|s: &mut State, tx: &mut Tx| {
-                let current = if s.map.color_by == ColorBy::Type { "type" } else { "age" };
-                let menu = PopupMenu::picker([("type", "File type"), ("age", "Last change")], current);
+                let by = s.settings.color_by;
+                let mut menu = PopupMenu::new()
+                    .item(PopupItem::new("type", "Colour by type").checked(by == ColorBy::Type))
+                    .item(PopupItem::new("age", "Colour by age").checked(by == ColorBy::Age));
+                if s.volume().is_some() {
+                    menu = menu.separator().item(PopupItem::new("free", "Show free space").checked(s.settings.free_space));
+                }
                 tx.popup_menu(menu, "color-by", |s: &mut State, picked, _| match picked {
                     Some("type") => s.set_color_by(ColorBy::Type),
                     Some("age") => s.set_color_by(ColorBy::Age),
+                    Some("free") => s.toggle_free_space(),
                     _ => {}
                 });
             })
@@ -77,7 +83,7 @@ pub fn header(s: &State, k: &Kit) -> El {
 }
 
 /// The name alone also for the folder that was scanned, whose full path is in the top bar.
-fn short_name(tree: &Tree, id: NodeId) -> &str {
+pub(super) fn short_name(tree: &Tree, id: NodeId) -> &str {
     let name = tree.name(id);
     Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name)
 }
@@ -87,7 +93,7 @@ fn legend(s: &State, k: &Kit) -> El {
     const ROOM: f32 = 560.0;
     let legend = row().key("legend").gap(12.0).items_center();
     let Some(report) = s.report.as_ref().filter(|_| s.map.size.0 >= ROOM) else { return legend };
-    let entries: Vec<(Color, &str)> = match s.map.color_by {
+    let entries: Vec<(Color, &str)> = match s.settings.color_by {
         ColorBy::Age => [(1.0, "Today"), (365.0, "A year ago"), (3650.0, "Older")].map(|(days, label)| (theme::age(days), label)).into(),
         ColorBy::Type => {
             let mut kinds = Kind::ALL;
@@ -143,8 +149,18 @@ pub fn map(s: &State, k: &Kit) -> El {
         });
 
     // At its own size, so that labels and picture agree while a resized map is still being drawn.
-    if let Some(whole) = drawn.folders.first() {
-        map = map.child(el().absolute(0.0, 0.0).size(whole.w, whole.h).pixels(&drawn.pixels));
+    map = map.child(el().absolute(0.0, 0.0).size(drawn.size.0, drawn.size.1).pixels(&drawn.pixels));
+    if let Some(([x, y, w, h], free)) = drawn.free {
+        if w >= 56.0 && h >= 34.0 {
+            let label = |line: String| text(line).font(theme::numbers(k.ty.small)).color(k.c.text_muted);
+            let space = col().absolute(x, y).size(w, h).center();
+            map = map.child(if w >= 100.0 { space.child(label(format!("{} free", bytes(free)))) } else { space.child(label(bytes(free))).child(label("free".to_owned())) });
+        }
+    }
+    // A small file can fit in the file table, where it takes no space of its own.
+    if drawn.size.0 > 0.0 && drawn.tiles.is_empty() && drawn.titled.is_empty() {
+        let reason = if tree.children(s.map.root).is_empty() { "This folder is empty" } else { "Nothing in this folder takes up space on the disk" };
+        map = map.child(col().absolute(0.0, 0.0).size(drawn.size.0, drawn.size.1).center().child(text(reason).font(k.ty.ui).color(k.c.text_muted)));
     }
     for titled in &drawn.titled {
         let t = titled.tile;

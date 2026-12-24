@@ -6,6 +6,7 @@ use blood_tree_engine::kind::Kind;
 use blood_tree_engine::report::Report;
 use blood_tree_engine::scan::NodeId;
 use rune::{Color, Pixels, oklch};
+use serde::{Deserialize, Serialize};
 use streemap::Rect;
 
 use crate::theme;
@@ -34,9 +35,9 @@ impl Tile {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorBy {
-    #[default]
     Type,
     Age,
 }
@@ -58,6 +59,8 @@ pub struct MapRequest {
     pub scale: f32,
     pub dark: bool,
     pub color_by: ColorBy,
+    /// Free bytes to show beside the files, or zero.
+    pub free: u64,
     pub highlight: Option<Highlight>,
     /// Seconds since 1970, for colouring by age.
     pub now: u32,
@@ -75,6 +78,10 @@ pub struct Titled {
 #[derive(Default)]
 pub struct Treemap {
     pub pixels: Pixels,
+    /// Width and height in points.
+    pub size: (f32, f32),
+    /// Left, top, width and height of the part that stands for free space, and its bytes.
+    pub free: Option<([f32; 4], u64)>,
     /// Files, and folders too small to subdivide.
     pub tiles: Vec<Tile>,
     /// Subdivided folders, outermost first.
@@ -99,7 +106,20 @@ impl Treemap {
             return Treemap::default();
         }
         let mut layout = Layout { report, scale: scale as f64, map: Treemap::default() };
-        layout.folder(request.root, Rect::from_size(w as f64, h as f64), 0);
+        let (whole, used) = (Rect::from_size(w as f64, h as f64), report.tree.counted(request.root) as f64);
+        let share = used / (used + request.free as f64).max(1.0);
+        // Along the shorter side, so that it stays apart from the files and is not a sliver.
+        let (files, free) = if w >= h {
+            let files = Rect { w: (whole.w * share).round(), ..whole };
+            (files, Rect { x: files.w, w: whole.w - files.w, ..whole })
+        } else {
+            let files = Rect { h: (whole.h * share).round(), ..whole };
+            (files, Rect { y: files.h, h: whole.h - files.h, ..whole })
+        };
+        layout.folder(request.root, files, 0);
+        let points = [free.x, free.y, free.w, free.h].map(|v| (v / f64::from(scale)) as f32);
+        layout.map.free = (request.free > 0).then_some((points, request.free));
+        layout.map.size = (w as f32 / scale, h as f32 / scale);
         let mut map = layout.map;
         map.pixels = Pixels::from_rgba(w as u32, h as u32, paint(report, &map, request, w, h));
         map
@@ -115,7 +135,14 @@ impl Treemap {
     pub fn renumbered(&self, now: impl Fn(NodeId) -> Option<NodeId>) -> Treemap {
         let tiles = |tiles: &[Tile]| tiles.iter().filter_map(|t| Some(Tile { id: now(t.id)?, ..*t })).collect();
         let titled = |t: &Titled| Some(Titled { tile: Tile { id: now(t.tile.id)?, ..t.tile }, outermost: now(t.outermost)?, ..*t });
-        Treemap { pixels: self.pixels.clone(), tiles: tiles(&self.tiles), folders: tiles(&self.folders), titled: self.titled.iter().filter_map(titled).collect() }
+        Treemap {
+            pixels: self.pixels.clone(),
+            size: self.size,
+            free: self.free,
+            tiles: tiles(&self.tiles),
+            folders: tiles(&self.folders),
+            titled: self.titled.iter().filter_map(titled).collect(),
+        }
     }
 
     pub fn tile(&self, id: NodeId) -> Option<Tile> {
@@ -301,7 +328,7 @@ mod tests {
         fs::write(dir.path().join("sub").join("small.bin"), vec![1u8; 1 << 20]).unwrap();
         let report = Report::scan(dir.path(), |_| true).unwrap();
         let request = MapRequest {
-            root: ROOT, width: 400.0, height: 400.0, scale: 1.0, dark: true, color_by: ColorBy::Type, highlight: None, now: 0,
+            root: ROOT, width: 400.0, height: 400.0, scale: 1.0, dark: true, color_by: ColorBy::Type, free: 0, highlight: None, now: 0,
         };
         let map = Treemap::new(&report, &request);
 

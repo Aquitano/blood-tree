@@ -28,6 +28,7 @@ use rune_kit::{SortDir, TableState};
 
 use crate::format::{bytes, counted, percent};
 use crate::selection::Selection;
+use crate::settings::{FastScan, Settings, Sort, SortBy, Theme};
 use crate::treemap::{ColorBy, Highlight, MapRequest, Treemap};
 
 const SEARCH_LIMIT: usize = 5000;
@@ -70,34 +71,6 @@ impl Tab {
             Tab::CleanUp => "cleanup",
             Tab::Changes => "changes",
         }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SortBy {
-    Name,
-    Folder,
-    Allocated,
-    Files,
-    Modified,
-}
-
-impl SortBy {
-    pub fn column(self) -> &'static str {
-        match self {
-            SortBy::Name => "name",
-            SortBy::Folder => "folder",
-            SortBy::Allocated => "allocated",
-            SortBy::Files => "files",
-            SortBy::Modified => "modified",
-        }
-    }
-
-    fn from_column(column: &str) -> SortBy {
-        [SortBy::Name, SortBy::Folder, SortBy::Files, SortBy::Modified]
-            .into_iter()
-            .find(|by| by.column() == column)
-            .unwrap_or(SortBy::Allocated)
     }
 }
 
@@ -247,7 +220,6 @@ pub struct Map {
     /// Folders shown before this one, and those left by going back.
     pub visited: Vec<NodeId>,
     undone: Vec<NodeId>,
-    pub color_by: ColorBy,
     /// The view must not read this: moving the pointer changes only `outline` and [`State::pointed`].
     pub hovered: Option<NodeId>,
     pointer: Option<(f32, f32)>,
@@ -265,8 +237,8 @@ enum Outcome {
     Removed(Box<Removed>),
     Saved(PathBuf, io::Result<()>),
     Compared(Result<Comparison, OpenError>),
-    /// The answer to the system's question whether to run as administrator.
-    Elevated(Result<(), ElevationError>),
+    /// The answer to the system's question whether to run as administrator, and the drive picked for it.
+    Elevated(Option<PathBuf>, Result<(), ElevationError>),
 }
 
 /// What happened to the items the user wanted gone.
@@ -284,6 +256,15 @@ pub struct Confirm {
     pub staying: usize,
 }
 
+/// A drive waiting for the user to choose between the fast and the normal scan.
+pub struct Choice {
+    pub root: PathBuf,
+    /// The user said no when the system asked for administrator rights.
+    pub is_declined: bool,
+    /// Do the same for every drive from now on.
+    pub is_remembered: bool,
+}
+
 /// What a rescan of the same folder should show again.
 struct Place {
     root: PathBuf,
@@ -297,6 +278,9 @@ type ScanOutcome = (u64, Outcome);
 
 pub struct State {
     waker: Option<Waker>,
+    pub settings: Settings,
+    /// Nothing in tests and checks, which leave the user's settings alone.
+    settings_file: Option<PathBuf>,
     elevated: bool,
     pub volumes: Vec<Volume>,
     volume_reader: Latest<Vec<Volume>>,
@@ -314,8 +298,6 @@ pub struct State {
     pub replaced: bool,
 
     pub tab: Tab,
-    /// Width of the lists as a fraction of the window.
-    pub split: f32,
     pub width: f32,
     /// One for each tab.
     selections: [Selection; Tab::ALL.len()],
@@ -331,13 +313,12 @@ pub struct State {
     /// A scan during a removal could still count what is on its way out.
     rescans_after_removal: bool,
     pub confirming: Option<Confirm>,
-    /// A drive waiting for the user to choose between the fast and the normal scan.
-    pub choosing: Option<PathBuf>,
+    pub choosing: Option<Choice>,
+    pub shows_keys: bool,
     /// The open menu on systems without menus of their own, such as Linux.
     pub popup: Option<PopupMenuRequest>,
     returning: Option<Place>,
 
-    sort: (SortBy, SortDir),
     pub expanded: HashSet<NodeId>,
     pub rows: Vec<Row>,
     pub folders: TableState,
@@ -348,7 +329,6 @@ pub struct State {
     /// What the Files tab lists, from top to bottom.
     files_listed: Vec<NodeId>,
     pub match_keys: Vec<String>,
-    file_sort: (SortBy, SortDir),
     pub files: TableState,
     searcher: Latest<Matches>,
 
@@ -366,12 +346,19 @@ pub struct State {
 
 impl State {
     pub fn new() -> State {
-        let mut folders = TableState::new().key("folders");
-        folders.set_sort(SortBy::Allocated.column(), SortDir::Descending);
-        let mut files = TableState::new().key("files");
-        files.set_sort(SortBy::Allocated.column(), SortDir::Descending);
+        State::with_settings(Settings::default(), None)
+    }
+
+    /// Starts as `settings` say, and keeps `file` up to date with what the user changes.
+    pub fn with_settings(settings: Settings, file: Option<PathBuf>) -> State {
+        let sorted_table = |key: &str, sort: Sort| {
+            let mut table = TableState::new().key(key);
+            table.set_sort(sort.by.column(), sort.dir());
+            table
+        };
         State {
             waker: None,
+            settings_file: file,
             elevated: elevation::is_elevated(),
             volumes: Vec::new(),
             volume_reader: Latest::default(),
@@ -385,7 +372,6 @@ impl State {
             notice: None,
             replaced: false,
             tab: Tab::Folders,
-            split: 0.46,
             width: 0.0,
             selections: Default::default(),
             typed: TypeAhead::Idle,
@@ -397,18 +383,18 @@ impl State {
             confirming: None,
             choosing: None,
             popup: None,
+            shows_keys: false,
             returning: None,
-            sort: (SortBy::Allocated, SortDir::Descending),
             expanded: HashSet::new(),
             rows: Vec::new(),
-            folders,
+            folders: sorted_table("folders", settings.folders_sort),
             search: TextEdit::new(""),
             search_error: None,
             matches: None,
             files_listed: Vec::new(),
             match_keys: Vec::new(),
-            file_sort: (SortBy::Allocated, SortDir::Descending),
-            files,
+            files: sorted_table("files", settings.files_sort),
+            settings,
             searcher: Latest::default().debounce(Duration::from_millis(40)),
             types: TableState::new().key("types"),
             duplicates: Grouped::new("duplicates"),
@@ -422,7 +408,6 @@ impl State {
                 root: ROOT,
                 visited: Vec::new(),
                 undone: Vec::new(),
-                color_by: ColorBy::Type,
                 hovered: None,
                 pointer: None,
                 outline: Live::new([0.0; 4]),
@@ -461,26 +446,70 @@ impl State {
         self.report.as_ref().map(|r| &r.tree)
     }
 
-    // Scanning
+    // Settings
 
-    /// Scans what the user picked, and asks first where an administrator would get a much faster scan.
-    pub fn scan_picked(&mut self, root: PathBuf) {
-        if !self.elevated && self.volumes.iter().any(|v| v.is_faster_as_admin && v.root == root) {
-            self.choosing = Some(root);
-            self.focus = Some(FAST_BUTTON);
-        } else {
-            self.start_scan(root);
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.settings.theme = theme;
+        self.save_settings_soon();
+    }
+
+    pub fn set_fast_scan(&mut self, fast_scan: FastScan) {
+        self.settings.fast_scan = fast_scan;
+        self.save_settings_soon();
+    }
+
+    fn save_settings_soon(&self) {
+        let save = self.settings_saver();
+        std::thread::spawn(save);
+    }
+
+    /// Settings that cannot be written are not worth a message: the window works the same without them.
+    pub fn settings_saver(&self) -> impl FnOnce() + Send + 'static {
+        let (settings, file) = (self.settings.clone(), self.settings_file.clone());
+        move || {
+            let _ = file.map(|file| settings.save(&file));
         }
     }
 
+    // Scanning
+
+    /// Scans what the user picked. Where an administrator would get a much faster scan, the settings
+    /// decide, or the user does.
+    pub fn scan_picked(&mut self, root: PathBuf) {
+        let is_faster = !self.elevated && self.volumes.iter().any(|v| v.is_faster_as_admin && v.root == root);
+        match self.settings.fast_scan {
+            FastScan::Ask if is_faster => self.choose_scan(root, false),
+            FastScan::Always if is_faster => self.elevate(Some(root.clone()), Some(root)),
+            _ => self.start_scan(root),
+        }
+    }
+
+    /// Asks how to scan a drive.
+    pub fn choose_scan(&mut self, root: PathBuf, is_declined: bool) {
+        self.choosing = Some(Choice { root, is_declined, is_remembered: false });
+        self.focus = Some(if is_declined { NORMAL_BUTTON } else { FAST_BUTTON });
+    }
+
     pub fn scan_fast(&mut self) {
-        let Some(root) = self.choosing.take() else { return };
-        self.elevate(Some(root));
+        let Some(choice) = self.choosing.take() else { return };
+        if choice.is_remembered {
+            self.set_fast_scan(FastScan::Always);
+        }
+        self.elevate(Some(choice.root.clone()), Some(choice.root));
     }
 
     pub fn scan_normally(&mut self) {
-        let Some(root) = self.choosing.take() else { return };
-        self.start_scan(root);
+        let Some(choice) = self.choosing.take() else { return };
+        if choice.is_remembered {
+            self.set_fast_scan(FastScan::Never);
+        }
+        self.start_scan(choice.root);
+    }
+
+    /// The drive this scan covers from its top. A scan from a file says nothing about a drive of today.
+    pub fn volume(&self) -> Option<&Volume> {
+        let root = self.tree().filter(|_| !self.is_saved)?.path(ROOT);
+        self.volumes.iter().find(|v| v.root == root)
     }
 
     pub fn start_scan(&mut self, root: PathBuf) {
@@ -570,6 +599,7 @@ impl State {
         let mut changed = self.poll_scan();
         if let Some(volumes) = self.volume_reader.take() {
             self.volumes = volumes;
+            self.redraw_map();
             changed = true;
         }
         while let Ok((scan, outcome)) = self.outcomes.1.try_recv() {
@@ -578,9 +608,10 @@ impl State {
                 Outcome::Removed(removed) if scan != self.scan => self.error = removed.error,
                 Outcome::Compared(_) if scan != self.scan => {}
                 Outcome::Removed(removed) => self.land_removal(*removed),
-                Outcome::Opened(Ok(())) | Outcome::Elevated(Err(ElevationError::Declined)) => {}
-                Outcome::Elevated(Ok(())) => self.replaced = true,
-                Outcome::Elevated(Err(error)) => self.error = Some(error.to_string()),
+                Outcome::Opened(Ok(())) => {}
+                Outcome::Elevated(_, Ok(())) => self.replaced = true,
+                Outcome::Elevated(Some(root), Err(ElevationError::Declined)) => self.choose_scan(root, true),
+                Outcome::Elevated(_, Err(error)) => self.error = Some(error.to_string()),
                 Outcome::Saved(path, Ok(())) => self.notice = Some(format!("Saved {}", path.display())),
                 Outcome::Saved(path, Err(error)) => self.error = Some(format!("Could not write {}: {error}", path.display())),
                 Outcome::Compared(Ok(comparison)) => {
@@ -630,6 +661,7 @@ impl State {
         if let Some((result, took)) = done {
             if result.is_ok() {
                 self.is_saved = job.is_saved;
+                self.read_volumes();
             }
             self.job = None;
             self.finish(*result, took);
@@ -724,7 +756,7 @@ impl State {
         while let Some((id, depth)) = pending.pop() {
             self.rows.push(Row::item(self.scan, id, depth));
             if self.expanded.contains(&id) {
-                pending.extend(sorted(report, report.children_by_size(id), self.sort).into_iter().rev().map(|c| (c, depth + 1)));
+                pending.extend(sorted(report, report.children_by_size(id), self.settings.folders_sort).into_iter().rev().map(|c| (c, depth + 1)));
             }
         }
     }
@@ -739,10 +771,10 @@ impl State {
     }
 
     /// Sets the width of the window and the part of it that the lists take.
-    pub fn set_widths(&mut self, width: f32, split: f32) {
-        (self.width, self.split) = (width, split);
+    pub fn set_widths(&mut self, width: f32, divider: f32) {
+        (self.width, self.settings.divider) = (width, divider);
         // The other columns need this much, and a date cut in half says nothing.
-        let has_room = |others: f32| width * split >= others + 88.0;
+        let has_room = |others: f32| width * divider >= others + 88.0;
         self.folders.set_column_hidden("modified", !has_room(430.0));
         self.files.set_column_hidden("modified", !has_room(382.0));
     }
@@ -750,16 +782,16 @@ impl State {
     /// Takes a click on a column header of the open list.
     pub fn set_sort(&mut self, column: &str, dir: SortDir) {
         let by = SortBy::from_column(column);
-        let before = if self.tab == Tab::Files { self.file_sort.0 } else { self.sort.0 };
+        let before = if self.tab == Tab::Files { self.settings.files_sort } else { self.settings.folders_sort };
         // The first click on a number asks for the largest or the newest.
-        let starts_high = by != before && matches!(by, SortBy::Allocated | SortBy::Files | SortBy::Modified);
-        let dir = if starts_high { SortDir::Descending } else { dir };
-        self.table_mut().set_sort(by.column(), dir);
+        let starts_high = by != before.by && matches!(by, SortBy::Allocated | SortBy::Files | SortBy::Modified);
+        let sort = Sort { by, descending: starts_high || dir == SortDir::Descending };
+        self.table_mut().set_sort(by.column(), sort.dir());
         if self.tab == Tab::Files {
-            self.file_sort = (by, dir);
+            self.settings.files_sort = sort;
             self.list_files();
         } else {
-            self.sort = (by, dir);
+            self.settings.folders_sort = sort;
             self.rebuild_rows();
         }
     }
@@ -824,7 +856,7 @@ impl State {
     fn list_files(&mut self) {
         let Some(report) = &self.report else { return };
         let largest_first = self.matches.as_ref().map_or(&report.largest, |matches| &matches.ids);
-        self.files_listed = sorted(report, largest_first, self.file_sort);
+        self.files_listed = sorted(report, largest_first, self.settings.files_sort);
         self.match_keys = self.files_listed.iter().map(|&id| item_key(self.scan, id)).collect();
         let listed: HashSet<NodeId> = self.files_listed.iter().copied().collect();
         self.selections[Tab::Files as usize].renumber(|id| listed.contains(&id).then_some(id));
@@ -1046,7 +1078,10 @@ impl State {
                 let size = if on_disk == content { on_disk } else { format!("{on_disk} on disk for {content} of data") };
                 format!("{}    {size}{files}, {share} of the scan", tree.path(id).display())
             }
-            None => format!("{} in {}, scanned in {:.1} s", bytes(tree.allocated(ROOT)), files(ROOT), self.took.as_secs_f32()),
+            None => {
+                let source = if self.is_saved { "from a saved scan".to_owned() } else { format!("scanned in {:.1} s", self.took.as_secs_f32().max(0.1)) };
+                format!("{} in {}, {source}", bytes(tree.allocated(ROOT)), files(ROOT))
+            }
         };
         self.pointed.set(description);
     }
@@ -1137,7 +1172,12 @@ impl State {
     }
 
     pub fn set_color_by(&mut self, color_by: ColorBy) {
-        self.map.color_by = color_by;
+        self.settings.color_by = color_by;
+        self.redraw_map();
+    }
+
+    pub fn toggle_free_space(&mut self) {
+        self.settings.free_space = !self.settings.free_space;
         self.redraw_map();
     }
 
@@ -1154,7 +1194,8 @@ impl State {
             height,
             scale,
             dark: self.map.dark,
-            color_by: self.map.color_by,
+            color_by: self.settings.color_by,
+            free: self.volume().filter(|_| self.settings.free_space && self.map.root == ROOT).map_or(0, |v| v.free),
             highlight: self.highlight(),
             now: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 3600 * 3600) as u32),
         };
@@ -1279,10 +1320,20 @@ impl State {
         cfg!(windows) && !self.elevated
     }
 
-    /// Asks the system to start blood-tree again as administrator, which then scans `root`.
-    pub fn elevate(&self, root: Option<PathBuf>) {
-        let root = root.map(OsString::from);
-        self.spawn(move || Outcome::Elevated(elevation::relaunch_elevated(root.as_slice())));
+    /// Whether Windows lets the user drop a folder from Explorer, which has fewer rights than an elevated window.
+    pub fn takes_drops(&self) -> bool {
+        !(cfg!(windows) && self.elevated)
+    }
+
+    /// Asks the system to start blood-tree again as administrator, which then scans `root`. When the user
+    /// says no, the window offers the normal scan of `picked`.
+    pub fn elevate(&self, root: Option<PathBuf>, picked: Option<PathBuf>) {
+        let (root, save) = (root.map(OsString::from), self.settings_saver());
+        self.spawn(move || {
+            // The new window reads them when it opens.
+            save();
+            Outcome::Elevated(picked, elevation::relaunch_elevated(root.as_slice()))
+        });
     }
 
     /// Why an item has to stay, or nothing when the window may offer to delete it.
@@ -1443,8 +1494,9 @@ impl State {
     }
 }
 
-/// The key of the button that starts the fast scan.
+/// The keys of the buttons that start the fast and the normal scan.
 pub const FAST_BUTTON: &str = "scan-fast";
+pub const NORMAL_BUTTON: &str = "scan-normal";
 
 /// The key of the button that deletes.
 pub const CONFIRM_BUTTON: &str = "confirm-remove";
@@ -1490,8 +1542,8 @@ fn suggested(suggestion: &Suggestion) -> Vec<NodeId> {
 }
 
 /// Puts items that come largest first in another order.
-fn sorted(report: &Report, largest_first: &[NodeId], (by, dir): (SortBy, SortDir)) -> Vec<NodeId> {
-    let tree = &report.tree;
+fn sorted(report: &Report, largest_first: &[NodeId], sort: Sort) -> Vec<NodeId> {
+    let (tree, by, dir) = (&report.tree, sort.by, sort.dir());
     let mut ids = largest_first.to_vec();
     match by {
         SortBy::Name => ids.sort_by(|&a, &b| dir.apply(rune_kit::natural_cmp(tree.name(a), tree.name(b)))),

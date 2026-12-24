@@ -8,6 +8,7 @@
 mod format;
 mod icons;
 mod selection;
+mod settings;
 mod state;
 mod theme;
 mod treemap;
@@ -19,28 +20,30 @@ use std::time::{Duration, Instant};
 use blood_tree_engine::report::Report;
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
-use state::{CONFIRM_BUTTON, FAST_BUTTON, State, Tab};
+use settings::Settings;
+use state::{CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON, State, Tab};
 
 const SANS: &str = if cfg!(windows) { "Segoe UI Variable Text, Segoe UI" } else { "system-ui, Inter" };
-
-/// The folder given on the command line, if any.
-fn path_argument() -> Option<PathBuf> {
-    std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_dir())
-}
 
 fn setup(s: &mut State, waker: Waker) {
     s.set_waker(waker);
     s.read_volumes();
-    if let Some(root) = path_argument() {
-        s.start_scan(root);
+    match std::env::args_os().nth(1).map(PathBuf::from) {
+        Some(folder) if folder.is_dir() => s.start_scan(folder),
+        Some(saved) if saved.is_file() => s.open_saved(saved),
+        _ => {}
     }
 }
 
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.shows_keys {
+        s.shows_keys = !matches!(event.key, Key::Escape | Key::Enter | Key::Function(1));
+        return !s.shows_keys;
+    }
     if s.choosing.is_some() {
         match event.key {
             Key::Enter if tx.focused() == Some(FAST_BUTTON) => s.scan_fast(),
-            Key::Enter if tx.focused() == Some("scan-normal") => s.scan_normally(),
+            Key::Enter if tx.focused() == Some(NORMAL_BUTTON) => s.scan_normally(),
             Key::Enter | Key::Escape => s.choosing = None,
             _ => return false,
         }
@@ -52,6 +55,10 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Enter | Key::Escape => s.cancel_removal(),
             _ => return false,
         }
+        return true;
+    }
+    if event.key == Key::Function(1) {
+        s.shows_keys = true;
         return true;
     }
     if s.job.is_some() || s.report.is_none() {
@@ -146,7 +153,7 @@ fn app() -> App<State> {
                 tx.scroll_into_view_in(Tab::Files.table(), first.as_str());
             }
             if let Some(key) = s.focus.take() {
-                let is_button = [CONFIRM_BUTTON, FAST_BUTTON].contains(&key);
+                let is_button = [CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON].contains(&key);
                 tx.focus_when_shown(key, is_button);
                 if let Some(row) = s.cursor_key().filter(|_| !is_button) {
                     tx.scroll_into_view_in(key, row);
@@ -156,7 +163,8 @@ fn app() -> App<State> {
         }),
         on_key: Some(on_key),
         scenes: &[
-            ("speed", |s| s.choosing = Some(PathBuf::from(r"C:\"))),
+            ("speed", |s| s.choose_scan(PathBuf::from(r"C:\"), false)),
+            ("declined", |s| s.choose_scan(PathBuf::from(r"C:\"), true)),
             ("folders", scanned),
             ("files", |s| scanned_tab(s, Tab::Files)),
             ("types", |s| scanned_tab(s, Tab::Types)),
@@ -174,18 +182,30 @@ fn app() -> App<State> {
     })
     .wheel_glide(false)
     .on_popup_menu(|s: &mut State, request, _| s.popup = Some(request))
+    .on_placement(|s, placement, _| {
+        s.settings.window = Some(placement.into());
+        false
+    })
+    .on_quit(|s, _| s.settings_saver()())
 }
 
 fn main() {
     // The number winresource gives the icon.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
-    app().run();
+    let file = Settings::file();
+    let settings = file.as_deref().map(Settings::load).unwrap_or_default();
+    let mut app = app().color_scheme(settings.theme.scheme());
+    if let Some(window) = settings.window {
+        app = app.window_placement(window.into());
+    }
+    app.with_state(State::with_settings(settings, file)).run();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::FastScan;
     use blood_tree_engine::volumes::{Volume, VolumeKind};
     use blood_tree_engine::scan::{NodeId, ROOT};
     use rune::{Env, Mods, Runtime, WheelEvent};
@@ -274,6 +294,20 @@ mod tests {
         check("the wheel", &wheel);
         check("End", &|rt| press(rt, Key::End));
         check("a tab", &open_tab);
+    }
+
+    #[test]
+    fn the_map_follows_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        fs::write(dir.path().join("folder").join("a.bin"), vec![1u8; 1 << 20]).unwrap();
+        let mut rt = window(dir.path());
+        let dark = rt.state.map.drawn.clone();
+        rt.state.set_theme(settings::Theme::Light);
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rest(&mut rt);
+        assert!(!std::sync::Arc::ptr_eq(&dark, &rt.state.map.drawn));
     }
 
     fn find(state: &State, name: &str) -> NodeId {
@@ -442,6 +476,15 @@ mod tests {
         assert!(state.choosing.is_some() && state.job.is_none());
         state.scan_normally();
         assert!(state.choosing.is_none() && state.job.is_some());
+        assert_eq!(state.settings.fast_scan, FastScan::Ask);
+
+        state.cancel_scan();
+        state.scan_picked(root.clone());
+        state.choosing.as_mut().unwrap().is_remembered = true;
+        state.scan_normally();
+        state.cancel_scan();
+        state.scan_picked(root.clone());
+        assert!(state.choosing.is_none() && state.job.is_some(), "the choice was to be remembered");
 
         let mut state = State::new();
         state.volumes = vec![volume(false)];

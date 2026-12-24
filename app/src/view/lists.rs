@@ -89,7 +89,7 @@ fn name_cell(s: &State, tree: &Tree, id: NodeId, k: &Kit) -> Cell {
         el().size(14.0, 14.0).center().child(el().size(9.0, 9.0).radius(1.0).fill(theme::kind(Kind::of(tree.name(id)))))
     };
     let ink = if dim { k.c.text_muted } else { k.c.text_base };
-    let mut cell = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(mark).child(text(tree.name(id)).font(k.ty.ui).color(ink).truncate());
+    let mut cell = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(mark).child(text(super::map::short_name(tree, id)).font(k.ty.ui).color(ink).truncate());
     if let Some(note) = note {
         cell = cell.child(text(note).font(k.ty.small).color(k.c.text_faint));
     }
@@ -170,13 +170,18 @@ fn path_cell(path: String, k: &Kit) -> Cell {
 pub fn files(s: &State, k: &Kit) -> El {
     let summary = match (&s.search_error, &s.matches) {
         (Some(error), _) => text(error.clone()).font(k.ty.small).color(k.c.danger.fg).truncate(),
+        (None, Some(m)) if m.total == 0 => text("No matches").font(k.ty.small).color(k.c.text_muted),
         (None, Some(m)) => {
             let shown = if m.ids.len() < m.total { format!(", showing the largest {}", count(m.ids.len() as u64)) } else { String::new() };
             text(format!("{} using {}{shown}", counted(m.total as u64, "match").replace("matchs", "matches"), bytes(m.bytes)))
                 .font(theme::numbers(k.ty.small))
                 .color(k.c.text_muted)
         }
-        (None, None) => text(format!("The {} largest files", count(s.match_keys.len() as u64))).font(k.ty.small).color(k.c.text_muted),
+        (None, None) => {
+            let (shown, all) = (s.match_keys.len() as u64, s.tree().map_or(0, |tree| u64::from(tree.files(ROOT))));
+            let title = if shown < all { format!("The {} largest files", count(shown)) } else { counted(all, "file") };
+            text(title).font(k.ty.small).color(k.c.text_muted)
+        }
     };
     let (kit, look) = (k.clone(), RowLook::new(k));
     let table = Table::new(
@@ -384,7 +389,8 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
         match (s.cleanup.rows[i].content, column) {
             (RowContent::Group(g), "name") => Cell::el(
                 col()
-                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .child(text(groups[g].title.clone()).font(kit.ty.ui_medium).color(kit.c.text_base).truncate())
                     .child(text(groups[g].detail.clone()).font(kit.ty.small).color(kit.c.text_muted).truncate()),
             ),
@@ -398,7 +404,8 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
             (RowContent::Group(g), _) => Cell::text(bytes(groups[g].bytes)),
             (RowContent::Item(id), "name") => Cell::el(
                 col()
-                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .child(text(tree.name(id)).font(kit.ty.ui).color(kit.c.text_base).truncate())
                     .child(text(parent_path(tree, id)).font(kit.ty.small).color(kit.c.text_muted).truncate_middle()),
             ),

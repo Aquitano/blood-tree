@@ -63,6 +63,15 @@ The lists work like Explorer. The map and the status line show what is selected 
 | Alt+Left, Alt+Right, mouse back and forward | go through the folders the map has shown |
 | Ctrl+F, Esc | goes to the search, clears it |
 | Ctrl+1 to Ctrl+5, F5 | open a tab, scan again |
+| F1 | lists the keys in the window |
+
+The menu above the map changes what the colours mean, and can show the free space of a whole drive beside its files.
+
+Only an administrator may read the file table of most NTFS drives, so the window offers to restart as administrator for a fast scan. From such a window, files, folders and terminals open through the desktop and get the user's normal rights. Windows does not let you drop a folder from Explorer onto it.
+
+## Settings
+
+The "..." menu holds the theme and whether to scan drives as administrator. The window also remembers its place, the divider, the colours and the sort order. All of it is in `blood-tree/settings.json` in the system's folder for settings, which is `%APPDATA%` on Windows. Delete the file to start over.
 
 ## How the scan works
 
@@ -88,11 +97,13 @@ $env:BLOOD_TREE_SCENE_ROOT = "C:\Program Files"
 cargo run --release -p blood-tree -- --snap out.png --scene folders --settle
 ```
 
-The scenes are `speed`, `folders`, `files`, `types`, `duplicates`, `cleanup` and `changes`. The last one compares with the saved scan in `BLOOD_TREE_SCENE_SAVED`. `--script` replays input, and Rune's README lists every flag.
+The scenes are `speed`, `declined`, `folders`, `files`, `types`, `duplicates`, `cleanup` and `changes`. The last one compares with the saved scan in `BLOOD_TREE_SCENE_SAVED`. `--script` replays input, and Rune's README lists every flag. With any of these flags the window leaves your settings alone. `BLOOD_TREE_SETTINGS` names another settings file.
 
 To time each frame of a real window, build with `--features profile` and set `RUNE_FRAME_LOG=frames.jsonl`.
 
 ## Before a release
+
+Run `cargo test --release -p blood-tree-engine -- --ignored` as administrator. It checks that a program opened from an elevated process starts without administrator rights.
 
 Run `tools/measure-scan.ps1` in PowerShell 7, once in a normal terminal and once as administrator. It times a scan of `C:` and fails when other programs had to wait more than 250 ms for a small write. Tests cannot find that: they scan small folders, and an external drive that nothing writes to hides it.
 
