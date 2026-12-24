@@ -15,6 +15,9 @@ use crate::format::{bytes, change, count, counted, date, percent};
 use crate::state::{Row, RowContent, State, item_of_key};
 use crate::{icons, theme};
 
+/// The font of other systems is wider than that of Windows.
+const DATE_WIDTH: f32 = if cfg!(windows) { 88.0 } else { 112.0 };
+
 /// The window writes these keys itself, so they always name an item.
 fn node(key: &str) -> NodeId {
     item_of_key(key).unwrap_or(ROOT)
@@ -120,7 +123,7 @@ pub fn folders(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("share", "% of parent").width(92.0).resizable(false))
     .column(number("Size", "allocated", 82.0).sortable())
     .column(number("Files", "files", 76.0).sortable())
-    .column(number("Modified", "modified", 88.0).sortable())
+    .column(number("Modified", "modified", DATE_WIDTH).sortable())
     .cell(move |s: &State, i, column| {
         let (Some(report), RowContent::Item(id)) = (&s.report, s.rows[i].content) else { return Cell::text("") };
         let tree = &report.tree;
@@ -187,7 +190,7 @@ pub fn files(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("name", "Name").flex(1.0).min(150.0).sortable())
     .column(TableColumn::new("folder", "Folder").flex(1.0).min(125.0).sortable())
     .column(number("Size", "allocated", 82.0).sortable())
-    .column(number("Modified", "modified", 88.0).sortable())
+    .column(number("Modified", "modified", DATE_WIDTH).sortable())
     .cell(move |s: &State, i, column| {
         let Some(tree) = s.tree() else { return Cell::text("") };
         let id = node(&s.match_keys[i]);
