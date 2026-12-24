@@ -38,7 +38,7 @@ jobs:
           blood check
           blood test
           blood lint
-      - run: cargo test --locked -p blood-tree-engine
+      - run: cargo test --locked -p blood-tree-engine -p blood-tree-cli
       - run: cargo build --locked --release -p blood-tree-cli
       - name: Smoke scan
         run: ./target/release/bt "$PWD"
@@ -55,9 +55,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
-      - name: Install window libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
-      - run: cargo build --locked -p blood-tree
+      - run: cargo test --locked -p blood-tree
