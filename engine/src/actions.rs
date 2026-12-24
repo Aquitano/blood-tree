@@ -44,7 +44,13 @@ pub fn trash(paths: &[PathBuf]) -> Result<(), ActionError> {
     // Finder, the default, needs the user's permission for automation and may delete for good.
     #[cfg(target_os = "macos")]
     trash::macos::TrashContextExtMacos::set_delete_method(&mut context, trash::macos::DeleteMethod::NsFileManager);
-    context.delete_all(paths).map_err(|error| ActionError::Failed(error.to_string()))
+    // There the crate stops at the first item it cannot move.
+    let moved = if cfg!(target_os = "linux") {
+        paths.iter().map(|path| context.delete(path)).fold(Ok(()), Result::and)
+    } else {
+        context.delete_all(paths)
+    };
+    moved.map_err(|error| ActionError::Failed(error.to_string()))
 }
 
 /// Opens the folder that holds `path` in the file manager and selects it.
@@ -137,6 +143,19 @@ mod tests {
     fn a_missing_item_cannot_be_trashed() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(trash(&[dir.path().join("missing")]), Err(ActionError::Failed(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_item_that_cannot_be_trashed_does_not_keep_the_others() {
+        let dir = tempfile::Builder::new().prefix("blood-tree-trash-test-").tempdir().unwrap();
+        let file = dir.path().join("goes.txt");
+        std::fs::write(&file, "gone").unwrap();
+        assert!(trash(&[dir.path().join("missing"), file.clone()]).is_err());
+        assert!(!file.exists());
+
+        let ours = trash::os_limited::list().unwrap().into_iter().filter(|item| item.original_parent == dir.path());
+        trash::os_limited::purge_all(ours).unwrap();
     }
 
     #[cfg(any(windows, target_os = "linux"))]
