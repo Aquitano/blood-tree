@@ -83,7 +83,6 @@ To time each frame of a real window, build with `--features profile` and set `RU
 
 ## Limits
 
-- Reading the Master File Table has been checked on two external drives, but not yet on a system drive.
 - Folders your account cannot open are marked "no access", and their contents are missing from the totals.
 - On macOS, Blood supports Apple silicon only.
 - Blood and Rune are both pre-release, so `mise.toml` and `app/Cargo.toml` pin exact versions.
