@@ -48,7 +48,7 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.job.is_some() || s.report.is_none() {
         let cancels = event.key == Key::Escape && s.job.is_some();
         if cancels {
-            s.job = None;
+            s.cancel_scan();
         }
         return cancels;
     }

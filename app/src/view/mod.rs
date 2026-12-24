@@ -21,6 +21,8 @@ const STATUS: f32 = 26.0;
 const EDGE: f32 = 10.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // As in Explorer, a click on a button leaves the keyboard in the list.
+    cx.keyboard_focus_only();
     let dark = cx.system_dark();
     let k = theme::kit(dark);
     let mut layer = Vec::new();
@@ -36,6 +38,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(k.c.page)
         .motion(Spring::NONE)
         .instant_changes()
+        .preserve_focus_on_press(true)
         .on_button(|s: &mut State, button, _| {
             match button {
                 PointerButton::Back => s.zoom_back(),
@@ -354,7 +357,7 @@ fn scanning(job: &Job, s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .center()
-        .child(block.child(row().pt(8.0).child(Button::new("Cancel").on_press(|s: &mut State| s.job = None).build(k).key("cancel"))))
+        .child(block.child(row().pt(8.0).child(Button::new("Cancel").on_press(State::cancel_scan).build(k).key("cancel"))))
 }
 
 /// The right-click menu, the same for rows and tiles. It acts on everything that is selected.

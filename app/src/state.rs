@@ -526,6 +526,12 @@ impl State {
         self.map.root = zoomed.unwrap_or(ROOT);
     }
 
+    /// Back to what was shown before the scan.
+    pub fn cancel_scan(&mut self) {
+        self.job = None;
+        self.focus_list();
+    }
+
     /// Back to the list of drives.
     pub fn close(&mut self) {
         self.job = None;
@@ -620,13 +626,13 @@ impl State {
                 self.expanded = HashSet::from([ROOT]);
                 self.selections = Default::default();
                 self.leaving.clear();
+                self.rescans_after_removal = false;
                 self.confirming = None;
                 self.folders.reset_selection();
                 self.types.reset_selection();
                 self.duplicates.reset(self.scan);
                 self.cleanup.reset(self.scan);
                 self.comparison = None;
-                self.rescans_after_removal = false;
                 if self.tab == Tab::Changes {
                     self.tab = Tab::Folders;
                 }
@@ -905,6 +911,7 @@ impl State {
         // A suggestion stands for what it suggests. Copies are only picked one by one, or all of them could go.
         let group = suggestion.filter(|_| self.tab == Tab::CleanUp).map(suggested);
         self.error = None;
+        self.focus_list();
         let selection = &mut self.selections[self.tab as usize];
         match item {
             Some(id) => selection.pick(id, mods, &listed),
@@ -925,6 +932,7 @@ impl State {
 
     /// Prepares a right click on a row: it keeps a selection that holds the row, else selects the row.
     pub fn aim_at_row(&mut self, key: &str) {
+        self.focus_list();
         if !self.item_of(key).is_some_and(|id| self.selection().contains(id)) {
             self.select_row(key);
         }
@@ -1033,7 +1041,6 @@ impl State {
         if self.tab != Tab::Folders {
             self.open_tab(Tab::Folders);
         }
-        self.focus_list();
         let key = item_key(self.scan, id);
         self.folders.reveal(key.clone(), tx);
         self.press_row(&key, mods);
@@ -1046,7 +1053,6 @@ impl State {
         if matches!(self.tab, Tab::Folders | Tab::Types | Tab::Changes) || !self.listed().contains(&id) {
             self.reveal_with(id, mods, tx);
         } else {
-            self.focus_list();
             let key = item_key(self.scan, id);
             self.table_mut().reveal(key.clone(), tx);
             self.press_row(&key, mods);
@@ -1330,17 +1336,17 @@ impl State {
         if let Some((report, ids)) = removed.left {
             self.replace_report(report, &ids);
         }
+        if self.rescans_after_removal {
+            let error = self.error.take();
+            self.rescan();
+            self.error = error;
+        }
     }
 
     /// Swaps in the same scan without some of its items. Everything that holds an id has to follow.
     fn replace_report(&mut self, report: Report, ids: &[Option<NodeId>]) {
         let listed = self.listed();
         let Some(old) = self.report.take() else { return };
-        if self.rescans_after_removal {
-            let error = self.error.take();
-            self.rescan();
-            self.error = error;
-        }
         let now = |id: NodeId| ids[id as usize];
         let first_gone = listed.iter().position(|&id| now(id).is_none()).unwrap_or(listed.len());
         let (before, after) = listed.split_at(first_gone);
