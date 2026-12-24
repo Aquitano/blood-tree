@@ -189,6 +189,7 @@ priv fn step_mft(mut s: Scan, deadline: u64) -> bool needs { std.tasks.Tasks, Ke
         s.mft = .Some(move mft)
         return true
     }
+    let _ = Kernel.close(mft.handle)
     if !mft.failed && finish_mft(mut s.walk, move mft) { return false }
     // Whatever was wrong with the table, listing folders still works.
     s.walk.progress = Progress { files: 0, dirs: 0, allocated: 0, total: s.walk.progress.total }
@@ -207,10 +208,11 @@ priv fn finish_mft(mut w: Walk, move mft: Mft) -> bool {
     true
 }
 
-/// Releases what the folders still waiting hold on to.
+/// Releases what a scan that was stopped still holds on to.
 pub fn Scan.close(move s: Scan) needs { Kernel } {
     if std.os.target() is .Windows {
         for job in s.walk.pending { drop_job(job) }
+        if s.mft is .Some(mft) { let _ = Kernel.close(mft.handle) }
     }
 }
 

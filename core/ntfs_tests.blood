@@ -72,7 +72,7 @@ priv fn tree_of(user: Vec<Vec<u8>>) -> Built {
         let r = user[i].clone()
         read_record(mut r, FIRST_USER_RECORD + i.to_u32(), CLUSTER, mut c)
     }
-    let mft = Mft { path: [], cluster: CLUSTER, record: RECORD_BYTES, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    let mft = Mft { handle: 0, cluster: CLUSTER, record: RECORD_BYTES, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
     keep_chunk(mut mft, move c)
     let exclude: Vec<Exclude> = []
     let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return Built { nodes: [], names: std.bytes.Bytes.new() } }
@@ -129,7 +129,7 @@ test "folders inside each other and lengths past the record do not stop the scan
 }
 
 test "only the part of a chunk that holds used records is read" {
-    let mft = Mft { path: [], cluster: CLUSTER, record: RECORD_BYTES, records: 8192, extents: [], used: Vec.zeroed_u8(1024), chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    let mft = Mft { handle: 0, cluster: CLUSTER, record: RECORD_BYTES, records: 8192, extents: [], used: Vec.zeroed_u8(1024), chunks: [], names: std.bytes.Bytes.new(), failed: false }
     mft.used[513] = 0b0000_0010
     mft.used[515] = 0b0100_0000
     assert used_range(mft, 0, 4096) == (0, 0)

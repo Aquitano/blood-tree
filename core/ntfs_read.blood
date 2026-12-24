@@ -13,7 +13,9 @@ priv const MAX_RECORDS: u64 = 0xFFFF_0000
 priv struct Extent { at: u64, bytes: u64 }
 
 priv struct Mft {
-    path: Vec<u16>
+    /// Opened once for the whole scan. Windows writes out everything pending on a volume when a new
+    /// handle first reads from it, which stops every other program that writes there.
+    handle: u64
     cluster: u64
     record: u64
     records: u64
@@ -55,17 +57,15 @@ priv fn open_mft(path: str) -> Option<Mft> needs { Kernel } {
     let handle = open_source(units)
     if handle == 0 { return .None }
     let mft = locate_mft(handle)
-    let _ = Kernel.close(handle)
-    let .Some(found) = move mft else { return .None }
-    found.path = move units
-    .Some(move found)
+    if mft is .None { let _ = Kernel.close(handle) }
+    move mft
 }
 
 priv fn locate_mft(handle: u64) -> Option<Mft> needs { Kernel } {
     let pages = new_pages(PAGE)
     if !read_pages(handle, 0, mut pages, 0, SECTOR) { return .None }
     let start = pages.bytes.view_range(pages.from, pages.from + PAGE)
-    let mft = Mft { path: [], cluster: 0, record: 0, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    let mft = Mft { handle, cluster: 0, record: 0, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
     if start[0..4].eq(b"FILE") {
         let size: u64 = 0
         mft.record = std.bytes.load_u32_le(start, 28).to_u64()
@@ -270,8 +270,6 @@ priv fn count_chunk(c: Chunk, mut progress: Progress) {
 /// `None` when the source cannot be read.
 priv fn read_chunks(mft: Mft, next: std.sync.Atomic<u64>, deadline: u64) -> Option<Vec<Chunk>> needs { Kernel } {
     let out: Vec<Chunk> = []
-    let handle = open_source(mft.path)
-    if handle == 0 { return .None }
     let pages = new_pages(RECORDS_PER_CHUNK * mft.record)
     let fine = true
     while fine && std.perf.now_ns() < deadline {
@@ -279,10 +277,9 @@ priv fn read_chunks(mft: Mft, next: std.sync.Atomic<u64>, deadline: u64) -> Opti
         if first >= mft.records { break }
         let count = std.num.min(RECORDS_PER_CHUNK, mft.records - first)
         let (from, to) = used_range(mft, first, count)
-        fine = read_records(handle, mft, first + from, to - from, mut pages)
+        fine = read_records(mft, first + from, to - from, mut pages)
         if fine { out.push(decode_chunk(mft, first, count, from, to, mut pages)) }
     }
-    let _ = Kernel.close(handle)
     if fine { .Some(move out) } else { .None }
 }
 
@@ -296,7 +293,7 @@ priv fn used_range(mft: Mft, first: u64, count: u64) -> (u64, u64) {
     if from == to { (0, 0) } else { (from - from % (PAGE / mft.record), to) }
 }
 
-priv fn read_records(handle: u64, mft: Mft, first: u64, count: u64, mut pages: Pages) -> bool needs { Kernel } {
+priv fn read_records(mft: Mft, first: u64, count: u64, mut pages: Pages) -> bool needs { Kernel } {
     let skip = first * mft.record
     let into: u64 = 0
     let wanted = count * mft.record
@@ -307,7 +304,7 @@ priv fn read_records(handle: u64, mft: Mft, first: u64, count: u64, mut pages: P
             continue
         }
         let bytes = std.num.min(e.bytes - skip, wanted - into)
-        if !read_pages(handle, e.at + skip, mut pages, into, bytes) { return false }
+        if !read_pages(mft.handle, e.at + skip, mut pages, into, bytes) { return false }
         into += bytes
         skip = 0
     }
