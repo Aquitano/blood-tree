@@ -249,7 +249,7 @@ fn picked_path(s: &mut State, answer: FileDialogResult, then: fn(&mut State, Pat
     match answer {
         Ok(Some(path)) => then(s, path),
         Ok(None) => {}
-        Err(error) => s.error = Some(format!("{error:?}")),
+        Err(error) => s.error = Some(error.to_string()),
     }
 }
 
