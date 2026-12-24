@@ -368,7 +368,7 @@ impl Finder<'_> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::import::sample_tree;

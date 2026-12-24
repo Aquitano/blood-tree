@@ -2,7 +2,7 @@
 //! term.
 
 use std::ops::{Range, RangeInclusive};
-use std::path::MAIN_SEPARATOR;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::time::SystemTime;
 
 use jiff::civil::{Date, Time};
@@ -185,11 +185,11 @@ fn check(tree: &Tree, names: &NameIndex, query: &Query, ids: impl Iterator<Item 
         if needs_path || needs_folded {
             let parent = tree.parent(id);
             if folder.id != parent {
-                let path = tree.folder_path(parent.unwrap_or(ROOT));
+                let path = tree.folder_path(parent.unwrap_or(ROOT)).replace(tree.separator(), MAIN_SEPARATOR_STR);
                 let folded_path = fold(&path);
                 folder = Folder { id: parent, len: path.len(), units: utf16_len(&path), path, folded_len: folded_path.len(), folded_path };
             }
-            let end = if tree.is_dir(id) { std::path::MAIN_SEPARATOR_STR } else { "" };
+            let end = if tree.is_dir(id) { MAIN_SEPARATOR_STR } else { "" };
             if needs_path {
                 folder.path.truncate(folder.len);
                 folder.path.extend([name, end]);

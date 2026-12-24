@@ -1,7 +1,6 @@
 //! Writes a scan as WizTree's CSV or as JSON.
 
 use std::io::{self, Write};
-use std::path::MAIN_SEPARATOR;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -154,7 +153,7 @@ impl Report {
 
     fn push_csv_row(&self, out: &mut Vec<u8>, id: NodeId, path: &str, zone: &TimeZone) -> io::Result<()> {
         let node = self.tree.info(id);
-        let separator = if self.tree.is_dir(id) && !path.ends_with(MAIN_SEPARATOR) { std::path::MAIN_SEPARATOR_STR } else { "" };
+        let separator = if self.tree.is_dir(id) && !path.ends_with(self.tree.separator()) { self.tree.separator() } else { "" };
         let hard_link = if self.tree.is_hard_link(id) { "0" } else { "" };
         write!(out, "\"{}{separator}\",{},{hard_link}{},", path.replace('"', "\"\""), node.size, node.allocated)?;
         if node.modified != 0 {
@@ -167,7 +166,7 @@ impl Report {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::import::{read_csv, sample_tree};

@@ -177,7 +177,7 @@ impl<'a, W: Write> Show<'a, W> {
     fn item_line(&mut self, report: &Report, id: NodeId) -> io::Result<()> {
         let item = report.item(id);
         let date = item.modified.map_or_else(String::new, |t| t.to_zoned(jiff::tz::TimeZone::system()).date().to_string());
-        let path = if report.tree.is_dir(id) { with_separator(&item.path) } else { item.path };
+        let path = if report.tree.is_dir(id) { with_separator(&item.path, report.tree.separator()) } else { item.path };
         writeln!(self.out, "{:>11}  {:<10}  {}", self.size(item.allocated), date.dimmed(), plain(&path))
     }
 
@@ -364,7 +364,7 @@ impl<'a, W: Write> Show<'a, W> {
         for c in shown {
             let kind = serde_json::to_string(&c.kind)?;
             let path = c.path.to_string_lossy();
-            let path = if c.is_dir { with_separator(&path) } else { path.into_owned() };
+            let path = if c.is_dir { with_separator(&path, after.tree.separator()) } else { path.into_owned() };
             writeln!(self.out, "{:>12}  {:<8} {}", self.signed(c.delta()), kind.trim_matches('"').dimmed(), plain(&path))?;
         }
         self.omitted(changes.len() - shown.len(), "changes")
@@ -439,13 +439,13 @@ fn paths(report: &Report, ids: &[NodeId]) -> Vec<String> {
     ids.iter().map(|&id| report.tree.path(id).to_string_lossy().into_owned()).collect()
 }
 
-fn with_separator(path: &str) -> String {
-    if path.ends_with(std::path::MAIN_SEPARATOR) { path.to_owned() } else { format!("{path}{}", std::path::MAIN_SEPARATOR) }
+fn with_separator(path: &str, separator: &str) -> String {
+    if path.ends_with(separator) { path.to_owned() } else { format!("{path}{separator}") }
 }
 
 fn label(report: &Report, id: NodeId) -> String {
     let name = report.tree.name(id);
-    let name = if report.tree.is_dir(id) { plain(&with_separator(name)).blue().to_string() } else { plain(name).into_owned() };
+    let name = if report.tree.is_dir(id) { plain(&with_separator(name, report.tree.separator())).blue().to_string() } else { plain(name).into_owned() };
     match (report.tree.is_link(id), report.tree.is_hard_link(id), report.tree.is_unreadable(id)) {
         (true, ..) => format!("{name} {}", "link".dimmed()),
         (_, true, _) => format!("{name} {}", "hard link".dimmed()),

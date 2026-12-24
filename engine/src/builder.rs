@@ -1,7 +1,7 @@
 //! Lays out files and folders that arrive in any order the way [`Tree`] needs them.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::scan::{Flags, LayoutError, Node, NodeId, ROOT, Tree};
 
@@ -129,34 +129,33 @@ impl Tree {
     pub(crate) fn folder_path(&self, id: NodeId) -> String {
         let mut above: Vec<&str> = std::iter::successors(Some(id), |&up| self.parent(up)).map(|up| self.name(up)).collect();
         let mut path = above.pop().unwrap_or_default().to_owned();
-        if !path.ends_with(MAIN_SEPARATOR) {
-            path.push(MAIN_SEPARATOR);
+        let separator = self.separator();
+        if !path.ends_with(separator) {
+            path.push_str(separator);
         }
         for name in above.into_iter().rev() {
             path.push_str(name);
-            path.push(MAIN_SEPARATOR);
+            path.push_str(separator);
         }
         path
     }
 
-    /// The folder at `path`, given in full or relative to the root, ignoring ASCII case.
+    /// The folder at `path`, given in full or relative to the root. Paths from Windows ignore ASCII case.
     pub fn find_path(&self, path: &Path) -> Option<NodeId> {
-        let root = Path::new(self.name(ROOT));
-        let mut wanted = path.components();
-        let mut start = root.components();
-        if path.has_root() {
-            for part in start.by_ref() {
-                let same = wanted.next()?.as_os_str().eq_ignore_ascii_case(part.as_os_str());
-                if !same {
-                    return None;
-                }
+        let is_windows = self.separator() == "\\";
+        let is_separator = |c| c == '/' || (is_windows && c == '\\');
+        let is_part = |part: &&str| !matches!(*part, "" | ".");
+        let same = |a: &str, b: &str| if is_windows { a.eq_ignore_ascii_case(b) } else { a == b };
+
+        let path = path.to_str()?;
+        let mut wanted = path.split(is_separator).filter(is_part);
+        if path.starts_with(is_separator) || (is_windows && path.contains(':')) {
+            let mut root = self.name(ROOT).split(is_separator).filter(is_part);
+            if !root.all(|part| wanted.next().is_some_and(|w| same(part, w))) {
+                return None;
             }
         }
-        let mut at = ROOT;
-        for part in wanted.filter(|c| *c != std::path::Component::CurDir) {
-            at = self.children(at).find(|&c| part.as_os_str().eq_ignore_ascii_case(self.name(c)))?;
-        }
-        Some(at)
+        wanted.try_fold(ROOT, |at, part| self.children(at).find(|&child| same(self.name(child), part)))
     }
 
     /// Copies one folder out as a tree of its own.
@@ -250,6 +249,20 @@ fn same_file(node: &Node) -> (u64, u64, u32) {
 mod tests {
     use super::*;
     use crate::import::sample_tree;
+
+    #[test]
+    fn folders_are_found_by_the_rules_of_the_system_that_was_scanned() {
+        let windows = sample_tree("\"C:\\r\\Foo\\a.txt\",1,1,,32,0,0\n\"C:\\r\\b.txt\",1,1,,32,0,0");
+        let foo = windows.find_path(Path::new(r"c:\R\foo")).unwrap();
+        assert_eq!((windows.find_path(Path::new("foo")), windows.path(foo)), (Some(foo), PathBuf::from(r"C:\r\Foo")));
+        assert_eq!(windows.find_path(Path::new(r"D:\r\Foo")), None);
+
+        let linux = sample_tree("\"/r/Foo/a.txt\",1,1,,32,0,0\n\"/r/foo/b\\c.txt\",1,1,,32,0,0");
+        for path in ["/r/Foo", "/r/foo", "/r/foo/b\\c.txt"] {
+            assert_eq!(linux.path(linux.find_path(Path::new(path)).unwrap()), PathBuf::from(path));
+        }
+        assert_eq!(linux.find_path(Path::new("FOO")), None);
+    }
 
     #[test]
     fn removed_items_leave_the_totals_above_them() {

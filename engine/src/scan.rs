@@ -289,16 +289,16 @@ impl Tree {
         &self.names()[n.name_off as usize..n.name_off as usize + n.name_len as usize]
     }
 
+    /// What separates folders in this scan's paths. A scan read from a file may come from another system.
+    pub fn separator(&self) -> &'static str {
+        if self.name(ROOT).starts_with('/') { "/" } else { "\\" }
+    }
+
     pub fn path(&self, id: NodeId) -> PathBuf {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut at = id;
-        while let Some(parent) = self.parent(at) {
-            parts.push(self.name(at));
-            at = parent;
+        match self.parent(id) {
+            Some(folder) => PathBuf::from(self.folder_path(folder) + self.name(id)),
+            None => self.root.clone(),
         }
-        let mut path = self.root.clone();
-        path.extend(parts.iter().rev());
-        path
     }
 
     pub fn size(&self, id: NodeId) -> u64 {
@@ -454,7 +454,7 @@ mod tests {
 
         let tree = import(&nodes).unwrap();
         assert_eq!(tree.size(ROOT), 10);
-        assert_eq!(tree.path(3), Path::new("C:\\").join("a").join("b"));
+        assert_eq!(tree.path(3), Path::new(r"C:\a\b"));
 
         let mut looping = nodes.clone();
         looping[1].first_child = 1;
