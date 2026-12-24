@@ -10,6 +10,7 @@ priv shareable extern service Kernel {
     fn open_relative(mut handle: u64, access: u32, @ptr attributes: [u64], mut status: IoStatus, share: u32, options: u32) -> i32 = "NtOpenFile";
     fn duplicate(from_process: u64, handle: u64, to_process: u64, mut copy: u64, access: u32, inherit: u32, options: u32) -> i32 = "NtDuplicateObject";
     fn file_info(handle: u64, class: u32, @ptr mut buf: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn set_file_info(handle: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetFileInformationByHandle";
     fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
     fn read_file(handle: u64, @ptr mut buf: [u8], size: u32, done: u64, request: u64) -> i32 = "ReadFile";
     fn create_event(security: u64, manual_reset: i32, signaled: i32, name: u64) -> u64 = "CreateEventW";
@@ -28,6 +29,7 @@ priv struct IoStatus { status: u64, information: u64 }
 
 priv const FILE_LIST_DIRECTORY: u32 = 0x1
 priv const FILE_READ_ATTRIBUTES: u32 = 0x80
+priv const FILE_WRITE_ATTRIBUTES: u32 = 0x100
 priv const SYNCHRONIZE: u32 = 0x10_0000
 priv const SHARE_ALL: u32 = 7
 priv const OPEN_EXISTING: u32 = 3
@@ -91,7 +93,12 @@ priv fn nt_path(root: str) -> str {
 
 priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kernel } {
     let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
-    let handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE)
+    let quiet = job.quiet
+    let handle = if quiet { open_file(job.parent, job.path, FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE) } else { 0 }
+    if handle != 0 { keep_access_time(handle) } else {
+        quiet = false
+        handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE)
+    }
     drop_job(job)
     if handle == 0 { return out }
     let layout = WITH_FILE_ID
@@ -99,7 +106,7 @@ priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kerne
     loop {
         if Kernel.file_info(handle, layout.class, mut buf, LIST_BUFFER_BYTES.to_u32()) != 0 {
             started = true
-            parse_entries(buf, layout, handle, mut out)
+            parse_entries(buf, layout, handle, quiet, mut out)
             continue
         }
         let error = Kernel.last_error()
@@ -112,6 +119,14 @@ priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kerne
     }
     let _ = Kernel.close(handle)
     out
+}
+
+/// Tells NTFS not to note when this folder was read. Otherwise a scan writes to the disk for every
+/// folder, which slows it down and makes other programs wait.
+priv fn keep_access_time(handle: u64) needs { Kernel } {
+    // FILE_BASIC_INFO { created, accessed, written, changed, attributes }, where 0 leaves a field alone.
+    let info: [u64; 5] = [0, std.u64.MAX, 0, 0, 0]
+    let _ = Kernel.set_file_info(handle, 0, info, 40)
 }
 
 /// Opens the NUL-terminated `path` inside `parent` and returns 0 when Windows refuses.
@@ -127,7 +142,7 @@ priv fn open_file(parent: u64, path: [u16], access: u32) -> u64 needs { Kernel }
 }
 
 /// Reads one buffer of chained directory records.
-priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, mut out: Listing) needs { Kernel } {
+priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, quiet: bool, mut out: Listing) needs { Kernel } {
     let at: u64 = 0
     loop {
         let next = std.bytes.load_u32_le(buf, at).to_u64()
@@ -143,7 +158,7 @@ priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, mut out: Lis
             if is_dir && flags & FLAG_LINK == 0 {
                 let parent: u64 = 0
                 let _ = Kernel.duplicate(THIS_PROCESS, folder, THIS_PROCESS, mut parent, 0, 0, DUPLICATE_SAME_ACCESS)
-                out.dirs.push(DirJob { parent, path: utf16_nul(name), posix_path: std.bytes.Bytes.new(), dev: 0, node: out.entries.len().to_u32() })
+                out.dirs.push(DirJob { parent, path: utf16_nul(name), posix_path: std.bytes.Bytes.new(), dev: 0, node: out.entries.len().to_u32(), quiet })
             }
             let size = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 40) }
             let allocated = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 48) }

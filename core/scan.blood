@@ -96,6 +96,8 @@ priv struct DirJob {
     /// The device a POSIX scan stays on, or 0 for the root folder, which looks it up.
     dev: u64
     node: u32
+    /// On Windows, whether to try to leave the access time alone. Folders inside one that refused are not asked.
+    quiet: bool
 }
 
 /// What a scan can learn about the volume before it starts.
@@ -231,7 +233,7 @@ priv fn root_node() -> Node {
 }
 
 priv fn root_job(root: str) -> DirJob {
-    let job = DirJob { parent: 0, path: [], posix_path: std.bytes.Bytes.new(), dev: 0, node: 0 }
+    let job = DirJob { parent: 0, path: [], posix_path: std.bytes.Bytes.new(), dev: 0, node: 0, quiet: true }
     if std.os.target() is .Windows { job.path = std.sys.utf8_to_utf16_nul(nt_path(root)) } else { job.posix_path.push_str(root) }
     job
 }

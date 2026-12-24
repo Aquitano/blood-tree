@@ -61,6 +61,8 @@ Rust calls `bt_step` in a loop. Each call works for a short while on Blood's thr
 
 A folder's children sit next to each other and always after the folder, so folder totals need one pass from back to front. Files with several hard links count once. Junctions and symlinks are listed but not followed.
 
+Windows notes for every folder when it was last read, and writes that to the disk. A scan of a full drive caused gigabytes of such writes, so the scanner turns the note off for each folder it opens. That needs the right to change the folder, so folders of the system still get it.
+
 | System | How folders are read |
 | --- | --- |
 | Windows, whole NTFS drive that may be read directly (some external drives, others as administrator) | the Master File Table |
