@@ -5,6 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+use crate::elevation::is_elevated;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionError {
     /// This system has no such action.
@@ -55,17 +58,29 @@ pub fn trash(paths: &[PathBuf]) -> Result<(), ActionError> {
 
 /// Opens the folder that holds `path` in the file manager and selects it.
 pub fn reveal(path: &Path) -> Result<(), ActionError> {
+    #[cfg(windows)]
+    if is_elevated() {
+        return desktop::reveal(path);
+    }
     Ok(opener::reveal(path)?)
 }
 
-/// Opens `path` with its default program.
+/// Opens `path` with its default program, which never gets administrator rights from this process.
 pub fn open(path: &Path) -> Result<(), ActionError> {
+    #[cfg(windows)]
+    if is_elevated() {
+        return desktop::open(path);
+    }
     Ok(opener::open(path)?)
 }
 
 /// Opens a terminal in `path`, or in the folder that holds it when it is a file.
 pub fn terminal_here(path: &Path) -> Result<(), ActionError> {
     let folder = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    #[cfg(windows)]
+    if is_elevated() {
+        return desktop::terminal(folder);
+    }
     let mut last = ActionError::Unsupported;
     for mut terminal in terminals(folder) {
         match terminal.current_dir(folder).spawn() {
@@ -75,6 +90,85 @@ pub fn terminal_here(path: &Path) -> Result<(), ActionError> {
         }
     }
     Err(last)
+}
+
+/// Asks the desktop to start things, as if the user had double-clicked them there. They get the rights
+/// of the desktop, not those of this process.
+#[cfg(windows)]
+mod desktop {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
+    use windows::core::{BSTR, Interface};
+
+    use super::ActionError;
+
+    pub fn open(path: &Path) -> Result<(), ActionError> {
+        // The desktop would show its own message about a missing item and report success.
+        path.symlink_metadata()?;
+        execute(path, OsStr::new(""), path.parent().unwrap_or(path))
+    }
+
+    pub fn reveal(path: &Path) -> Result<(), ActionError> {
+        path.symlink_metadata()?;
+        let windows = windows_folder()?;
+        let mut arguments = OsString::from("/select,\"");
+        arguments.push(path);
+        arguments.push("\"");
+        execute(&windows.join("explorer.exe"), &arguments, &windows)
+    }
+
+    /// Windows 11 shows it in the terminal the user has chosen.
+    pub fn terminal(folder: &Path) -> Result<(), ActionError> {
+        execute(&windows_folder()?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"), OsStr::new(""), folder)
+    }
+
+    /// Programs are named by their full path, because a bare name could find one in the opened folder.
+    fn windows_folder() -> Result<PathBuf, ActionError> {
+        std::env::var_os("SystemRoot").map(PathBuf::from).ok_or(ActionError::Unsupported)
+    }
+
+    fn execute(file: &Path, arguments: &OsStr, folder: &Path) -> Result<(), ActionError> {
+        // SAFETY: this thread enters COM before it uses it, and leaves after the last interface is dropped.
+        let started = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().and_then(|()| {
+                let started = execute_in_shell(file, arguments, folder);
+                CoUninitialize();
+                started
+            })
+        };
+        started.map_err(|error| ActionError::Failed(format!("The desktop could not open {}: {}", file.display(), error.message())))
+    }
+
+    /// SAFETY: the calling thread must have entered COM.
+    unsafe fn execute_in_shell(file: &Path, arguments: &OsStr, folder: &Path) -> windows::core::Result<()> {
+        let text = |text: &OsStr| BSTR::from_wide(&text.encode_wide().collect::<Vec<_>>());
+        let nowhere = VARIANT::default();
+        let mut window = 0;
+        unsafe {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let desktop = windows.FindWindowSW(&nowhere, &nowhere, SWC_DESKTOP, &mut window, SWFO_NEEDDISPATCH)?;
+            let browser: IShellBrowser = desktop.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+            let view: IDispatch = browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
+            let shell: IShellDispatch2 = view.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
+            // Else what opens stays behind this window.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            shell.ShellExecute(
+                &text(file.as_os_str()),
+                &VARIANT::from(text(arguments)),
+                &VARIANT::from(text(folder.as_os_str())),
+                &VARIANT::default(),
+                &VARIANT::from(SW_SHOWNORMAL.0),
+            )
+        }
+    }
 }
 
 /// Terminals to try in order. Each starts in its working directory.
@@ -156,6 +250,28 @@ mod tests {
 
         let ours = trash::os_limited::list().unwrap().into_iter().filter(|item| item.original_parent == dir.path());
         trash::os_limited::purge_all(ours).unwrap();
+    }
+
+    /// Run it from an administrator's terminal too: `cargo test --release -p blood-tree-engine -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts a program on the desktop"]
+    fn the_desktop_starts_programs_with_normal_rights() {
+        const HIGH_INTEGRITY: &str = "S-1-16-12288";
+        let dir = tempfile::Builder::new().prefix("blood-tree, & (\u{fc}\u{4e16}) ").tempdir().unwrap();
+        let program = dir.path().join("say, & what \u{fc}\u{4e16}.cmd");
+        std::fs::write(&program, "@whoami /groups > groups.txt\r\n@ren groups.txt done.txt\r\n").unwrap();
+
+        desktop::open(&program).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // Only there when the program also started in its own folder.
+        let done = dir.path().join("done.txt");
+        while !done.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let groups = std::fs::read(done).unwrap();
+        assert!(!String::from_utf8_lossy(&groups).contains(HIGH_INTEGRITY));
+        assert!(desktop::open(&dir.path().join("missing.txt")).is_err());
     }
 
     #[cfg(any(windows, target_os = "linux"))]
