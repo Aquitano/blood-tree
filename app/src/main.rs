@@ -350,4 +350,28 @@ mod tests {
         let at = rt.state.cursor_key().and_then(state::item_of_key);
         assert_eq!(at, Some(find(&rt.state, "z.log")), "the other lists stay on their row");
     }
+
+    #[test]
+    fn the_last_copy_does_not_stay_selected_out_of_sight() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["a", "b"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+            fs::write(dir.path().join(folder).join("same.bin"), vec![1u8; 4 << 20]).unwrap();
+        }
+        let mut state = State::new();
+        state.start_scan(dir.path().to_owned());
+        settle(&mut state, State::is_working);
+        state.open_tab(state::Tab::Duplicates);
+        settle(&mut state, State::is_working);
+        state.toggle_group(0);
+        let (first, last) = (state.duplicates.rows[1].key.clone(), state.duplicates.rows[2].key.clone());
+        state.press_row(&last, Mods::NONE);
+        assert_eq!(state.selection().len(), 1);
+
+        let gone = state::item_of_key(&first).unwrap();
+        let report = state.report.clone().unwrap();
+        fs::remove_file(report.tree.path(gone)).unwrap();
+        state.land_removal(state::without_missing(&report, vec![gone]));
+        assert!(state.duplicates.rows.is_empty() && state.selection().is_empty());
+    }
 }

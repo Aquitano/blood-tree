@@ -1388,6 +1388,11 @@ impl State {
         if self.duplicates.groups.is_none() && self.duplicates.worker.is_busy() {
             self.find_duplicates();
         }
+        // A group that is gone or closed no longer shows its items, and nothing may stay selected out of sight.
+        for (rows, tab) in [(&self.duplicates.rows, Tab::Duplicates), (&self.cleanup.rows, Tab::CleanUp)] {
+            let shown: HashSet<NodeId> = rows.iter().filter_map(Row::item_id).collect();
+            self.selections[tab as usize].renumber(|id| shown.contains(&id).then_some(id));
+        }
         for (table, tab) in [
             (&mut self.folders, Tab::Folders),
             (&mut self.files, Tab::Files),
