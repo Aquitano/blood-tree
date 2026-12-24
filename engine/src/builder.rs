@@ -1,6 +1,6 @@
 //! Lays out files and folders that arrive in any order the way [`Tree`] needs them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use crate::scan::{Flags, LayoutError, Node, NodeId, ROOT, Tree};
@@ -183,8 +183,13 @@ impl Tree {
         nodes[0].child_count = 0;
         let mut names = String::new();
         let mut ids = vec![Some(ROOT)];
+        let mut uncounted: HashMap<_, u32> = HashMap::new();
         for id in self.ids().skip(1) {
             let node = self.info(id);
+            let is_gone = gone.contains(&id) || ids[node.parent as usize].is_none();
+            if is_gone && !node.flags.has(Flags::DIR) && !node.flags.has(Flags::HARD_LINK) {
+                *uncounted.entry(same_file(node)).or_default() += 1;
+            }
             // Folders come before what is in them, so the parent already has its new id.
             let Some(parent) = ids[node.parent as usize] else {
                 ids.push(None);
@@ -215,8 +220,30 @@ impl Tree {
             nodes.push(Node { parent, first_child: 0, child_count: 0, name_off: names.len() as u32, ..*node });
             names.push_str(self.name(id));
         }
+        // A file whose counted name went still takes its space under another name. The scan does not say
+        // which names belong together, so this goes by what all names of a file share.
+        for at in 1..nodes.len() {
+            let node = nodes[at];
+            if !node.flags.has(Flags::HARD_LINK) {
+                continue;
+            }
+            let Some(left) = uncounted.get_mut(&same_file(&node)).filter(|left| **left > 0) else { continue };
+            *left -= 1;
+            nodes[at].flags = Flags(node.flags.0 & !Flags::HARD_LINK.0);
+            let mut above = Some(node.parent);
+            while let Some(up) = above {
+                let folder = &mut nodes[up as usize];
+                folder.size += node.size;
+                folder.allocated += node.allocated;
+                above = (up != ROOT).then_some(folder.parent);
+            }
+        }
         Ok((Tree::from_nodes(self.path(ROOT), nodes, names)?, ids))
     }
+}
+
+fn same_file(node: &Node) -> (u64, u64, u32) {
+    (node.size, node.allocated, node.modified)
 }
 
 #[cfg(test)]
@@ -244,5 +271,26 @@ mod tests {
         let a = find(&left, "a").unwrap();
         assert_eq!(left.children(a).map(|id| left.name(id)).collect::<Vec<_>>(), ["next.bin"]);
         assert_eq!(left.size(a), 30);
+    }
+
+    #[test]
+    fn a_file_counts_until_its_last_name_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(dir.path().join("a").join("one.bin"), vec![1u8; 64 << 10]).unwrap();
+        std::fs::hard_link(dir.path().join("a").join("one.bin"), dir.path().join("b").join("two.bin")).unwrap();
+        let tree = Tree::scan(dir.path(), |_| true).unwrap();
+        let bytes = 64 << 10;
+        assert_eq!(tree.size(ROOT), bytes);
+
+        let counted = tree.ids().find(|&id| !tree.is_dir(id) && !tree.is_hard_link(id)).unwrap();
+        let (left, _) = tree.without(&[tree.parent(counted).unwrap()]).unwrap();
+        let other = left.ids().find(|&id| !left.is_dir(id)).unwrap();
+        assert_eq!((left.size(ROOT), left.size(left.parent(other).unwrap()), left.is_hard_link(other)), (bytes, bytes, false));
+
+        let (left, _) = left.without(&[other]).unwrap();
+        assert_eq!(left.size(ROOT), 0);
     }
 }
