@@ -100,14 +100,14 @@ pub fn folders(s: &State, k: &Kit) -> El {
         TableRowNesting::new(s.rows[i].depth, has_children.then(|| s.expanded.contains(&id)))
     })
     .row(|s: &State, i, el| match s.rows[i].content {
-        RowContent::Item(id) => el.on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el,
+        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
+        RowContent::Group(_) => el.press_on_down(),
     })
     .on_toggle(|s: &mut State, key, open, _| s.set_expanded(node(key), open))
     .on_sort(|s: &mut State, column, dir, _| s.set_sort(column, dir))
     .on_select(|s: &mut State, key, _| s.select(node(key)))
     .on_open(|s: &mut State, key, _| s.zoom_to(node(key)))
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0)
@@ -161,11 +161,11 @@ pub fn files(s: &State, k: &Kit) -> El {
     })
     .row(|s: &State, i, el| {
         let id = node(&s.match_keys[i]);
-        el.on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx))
+        el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx))
     })
     .on_select(|s: &mut State, key, _| s.select(node(key)))
     .on_open(|s: &mut State, key, tx| s.reveal(node(key), tx))
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
@@ -219,9 +219,10 @@ pub fn types(s: &State, k: &Kit) -> El {
             _ => Cell::text(count(t.files)).muted(),
         }
     })
+    .row(|_: &State, _, el| el.press_on_down())
     .on_select(|s: &mut State, _, _| s.redraw_map())
     .on_open(|s: &mut State, key, _| s.search_for(if key == "." { "*.".to_owned() } else { format!("*{key}") }))
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0)
@@ -304,8 +305,8 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
     })
     .row_nesting(|s: &State, i| nesting(&s.duplicates.rows, i, |g| s.duplicates.expanded.contains(&g)))
     .row(|s: &State, i, el| match s.duplicates.rows[i].content {
-        RowContent::Item(id) => el.on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el,
+        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
+        RowContent::Group(_) => el.press_on_down(),
     })
     .on_toggle(|s: &mut State, key, _, _| group_of(key).into_iter().for_each(|g| s.toggle_group(g)))
     .on_select(|s: &mut State, key, _| picked(s, key))
@@ -313,7 +314,7 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
         Some(g) => s.toggle_group(g),
         None => s.reveal(node(key), tx),
     })
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
@@ -372,8 +373,8 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
     })
     .row_nesting(|s: &State, i| nesting(&s.cleanup.rows, i, |g| s.cleanup.expanded.contains(&g)))
     .row(|s: &State, i, el| match s.cleanup.rows[i].content {
-        RowContent::Item(id) => el.on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
-        RowContent::Group(_) => el,
+        RowContent::Item(id) => el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| super::open_item_menu(s, id, at, tx)),
+        RowContent::Group(_) => el.press_on_down(),
     })
     .on_toggle(|s: &mut State, key, _, _| group_of(key).into_iter().for_each(|g| s.toggle_group(g)))
     .on_select(|s: &mut State, key, _| picked(s, key))
@@ -381,7 +382,7 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
         Some(g) => s.toggle_group(g),
         None => s.reveal(node(key), tx),
     })
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
@@ -438,6 +439,7 @@ pub fn changes(s: &State, k: &Kit) -> El {
             _ => Cell::text(change(c.delta())),
         }
     })
+    .row(|_: &State, _, el| el.press_on_down())
     .on_select(|s: &mut State, _, _| s.redraw_map())
     .on_open(|s: &mut State, key, tx| {
         let path = key.parse::<usize>().ok().and_then(|i| s.comparison.as_ref()?.changes.get(i)).map(|c| c.path.clone());
@@ -445,7 +447,7 @@ pub fn changes(s: &State, k: &Kit) -> El {
             s.reveal(id, tx);
         }
     })
-    .scroll_bar(true)
+    .scroll_bar_styled(theme::scroll_bar(k))
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);

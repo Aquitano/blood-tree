@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use blood_tree_engine::actions;
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::{NodeId, ROOT};
-use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Phase, PopupItem, PopupMenu, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Phase, PopupItem, PopupMenu, Spring, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::format::{bytes, counted};
@@ -35,6 +35,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.page)
+        .motion(Spring::NONE)
+        .instant_changes()
         // The map is painted for one theme, so a theme change has to reach the worker.
         .on_layout(move |s: &mut State, [_, _, w, _]| {
             s.width = w;
@@ -254,6 +256,7 @@ fn tabs(s: &State, k: &Kit) -> El {
             .px(8.0)
             .gap(5.0)
             .items_center()
+            .press_on_down()
             .on_press(move |s: &mut State| s.open_tab(tab))
             .child(text(tab.label()).font(if on { k.ty.ui_medium } else { k.ty.ui }).color(if on { k.c.text_base } else { k.c.text_muted }));
         if let Some(n) = badge {

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use blood_tree_engine::actions;
 use blood_tree_engine::report::Report;
-use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
+use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
 use state::{State, Tab};
 
@@ -81,8 +81,8 @@ fn settle(s: &mut State, waiting: fn(&State) -> bool) {
     }
 }
 
-fn main() {
-    rune::run(AppSpec {
+fn app() -> App<State> {
+    App::new(AppSpec {
         min_size: Some((820.0, 480.0)),
         families: (SANS, "ui-monospace"),
         setup: Some(setup),
@@ -109,15 +109,39 @@ fn main() {
             }),
         ],
         ..AppSpec::new("blood-tree", (1320.0, 820.0), State::new, view::view)
-    });
+    })
+    .wheel_glide(false)
+}
+
+fn main() {
+    app().run();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use blood_tree_engine::scan::ROOT;
-    use rune::{Env, Runtime};
+    use rune::{Env, Mods, Runtime, WheelEvent};
     use std::fs;
+    use std::path::Path;
+
+    /// A window that shows a finished scan of `root`, map included.
+    fn window(root: &Path) -> Runtime<State> {
+        let mut rt = app().headless_runtime((1000.0, 700.0), Env { system_dark: true, scale: 1.0 });
+        rt.state.finish(Report::scan(root, |_| true).map_err(|e| e.to_string()), Duration::ZERO);
+        rest(&mut rt);
+        rt
+    }
+
+    /// Draws frames until no worker owes the window anything.
+    fn rest(rt: &mut Runtime<State>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        rt.frame(1.0);
+        while rt.state.is_working() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            rt.frame(1.0 / 60.0);
+        }
+    }
 
     #[test]
     fn clicking_a_treemap_tile_reveals_its_row() {
@@ -126,15 +150,7 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("movie.mkv"), vec![1u8; 4 << 20]).unwrap();
 
-        let mut state = State::new();
-        state.finish(Report::scan(dir.path(), |_| true).map_err(|e| e.to_string()), Duration::ZERO);
-        let mut rt = Runtime::new(state, view::view, (1000.0, 700.0), Env { system_dark: true, scale: 1.0 });
-        rt.poll = Some(|s: &mut State, _, _| s.poll());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while rt.state.map.drawn.tiles.is_empty() && Instant::now() < deadline {
-            rt.frame(1.0 / 60.0);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let mut rt = window(dir.path());
         assert_eq!(rt.state.rows.len(), 2, "only the root is open at first");
 
         let (x, y) = rt.find("map").unwrap();
@@ -146,6 +162,47 @@ mod tests {
         let tree = rt.state.tree().unwrap();
         assert_eq!(rt.state.selected.map(|id| tree.name(id)), Some("movie.mkv"));
         assert_eq!(rt.state.rows.len(), 4, "every folder above the file is open");
+    }
+
+    #[test]
+    fn every_input_shows_its_final_picture_in_the_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..60 {
+            fs::create_dir(dir.path().join(format!("{i}"))).unwrap();
+            fs::write(dir.path().join(format!("{i}")).join("a.bin"), b"abc").unwrap();
+        }
+        let mut rt = window(dir.path());
+
+        type Input = fn(&mut Runtime<State>);
+        let press = |rt: &mut Runtime<State>, key| rt.key(KeyEvent { key, mods: Mods::NONE });
+        let click: Input = |rt| {
+            rt.pointer_move(200.0, 170.0);
+            rt.pointer_down(200.0, 170.0);
+            rt.pointer_up(200.0, 170.0);
+        };
+        // Without the pointer, because the row that scrolls under it lights up a little later.
+        let wheel: Input = |rt| {
+            rt.pointer_leave();
+            let mut notch = WheelEvent::new(0.0, -100.0).precise(false).notch(true);
+            (notch.x, notch.y) = (200.0, 170.0);
+            rt.wheel_event(notch);
+        };
+        let open_tab: Input = |rt| {
+            let (x, y) = rt.find("tab-Types").unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+        };
+        let mut check = |name: &str, input: &dyn Fn(&mut Runtime<State>)| {
+            rest(&mut rt);
+            input(&mut rt);
+            let next = rt.frame_snapshot(1.0 / 60.0).snapshot;
+            assert!(next == rt.frame_snapshot(1.0).snapshot, "{name} is still moving");
+        };
+        check("a click", &click);
+        check("opening a folder", &|rt| press(rt, Key::Right));
+        check("the wheel", &wheel);
+        check("End", &|rt| press(rt, Key::End));
+        check("a tab", &open_tab);
     }
 
     #[test]

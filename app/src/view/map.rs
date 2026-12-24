@@ -87,18 +87,18 @@ pub fn map(s: &State, k: &Kit) -> El {
         .clip_soft(0.0)
         .role("img")
         .label("Treemap")
-        .pixels(&drawn.pixels)
         .on_layout_tx(|s: &mut State, [_, _, w, h], tx| s.resize_map(w, h, tx.scale()))
         .on_pointer_move_local(|s: &mut State, p, tx| {
-            s.hover(s.map.drawn.at(p.x, p.y));
+            s.point_at(Some((p.x, p.y)));
             tx.live_only();
         })
         .on_hover_change(|s: &mut State, inside, tx| {
             if !inside {
-                s.hover(None);
+                s.point_at(None);
             }
             tx.live_only();
         })
+        .press_on_down()
         .on_press(|s: &mut State, tx: &mut Tx| {
             if let Some(id) = s.map.hovered {
                 s.reveal(id, tx);
@@ -115,6 +115,10 @@ pub fn map(s: &State, k: &Kit) -> El {
             }
         });
 
+    // At its own size, so that labels and picture agree while a resized map is still being drawn.
+    if let Some(whole) = drawn.folders.first() {
+        map = map.child(el().absolute(0.0, 0.0).size(whole.w, whole.h).pixels(&drawn.pixels));
+    }
     for titled in &drawn.titled {
         let t = titled.tile;
         let (ink, size_ink) = if titled.depth == 1 { (k.c.text_base, k.c.text_muted) } else { (k.c.text_muted, k.c.text_faint) };

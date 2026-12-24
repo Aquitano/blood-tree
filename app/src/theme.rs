@@ -1,8 +1,8 @@
 //! Colours, type and table look. One accent, flat surfaces, thin rules.
 
 use blood_tree_engine::kind::Kind;
-use rune::{Color, TextStyle, oklch};
-use rune_kit::{Kit, PaletteSeed, TableStyle};
+use rune::{Anim, Color, Spring, TextStyle, oklch};
+use rune_kit::{Kit, PaletteSeed, ScrollBarStyle, TableStyle};
 
 const TABULAR: &str = "'tnum' 1";
 
@@ -15,6 +15,12 @@ pub fn kit(dark: bool) -> Kit {
     let mut kit = Kit::from_palette(seed);
     kit.radius.sm = 3.0;
     kit.radius.md = 4.0;
+    // Every change shows whole in the next frame. Anything slower reads as lag.
+    kit.motion.control = Spring::NONE;
+    kit.motion.overlay = Spring::NONE;
+    kit.motion.disclosure = Spring::NONE;
+    kit.motion.hover = Some((Anim::INSTANT, Anim::INSTANT));
+    kit.motion.press = Some((Anim::INSTANT, Anim::INSTANT));
     kit
 }
 
@@ -53,6 +59,12 @@ pub fn table(k: &Kit) -> TableStyle {
         selected: k.c.text_base.alpha(if k.dark { 0.13 } else { 0.09 }),
         ..TableStyle::from_kit(k)
     }
+}
+
+/// Always there and never gliding, unlike the kit's own bar.
+pub fn scroll_bar(k: &Kit) -> ScrollBarStyle {
+    let thumb = |strength| k.c.text_base.alpha(strength);
+    ScrollBarStyle::native(thumb(0.28), thumb(0.5)).webkit_parts(10.0, 2.0, 0.0).inside().always_visible()
 }
 
 /// Colour of a file category, in the map and beside file names.

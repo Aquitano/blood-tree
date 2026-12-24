@@ -187,6 +187,7 @@ pub struct Map {
     pub color_by: ColorBy,
     /// The view must not read this: moving the pointer changes only `outline` and [`State::pointed`].
     pub hovered: Option<NodeId>,
+    pointer: Option<(f32, f32)>,
     pub outline: Live<[f32; 4]>,
     /// Width and height in points, and pixels per point.
     pub size: (f32, f32, f32),
@@ -309,6 +310,7 @@ impl State {
                 root: ROOT,
                 color_by: ColorBy::Type,
                 hovered: None,
+                pointer: None,
                 outline: Live::new([0.0; 4]),
                 size: (0.0, 0.0, 1.0),
                 dark: true,
@@ -429,7 +431,8 @@ impl State {
         }
         if let Some(map) = self.map.worker.take() {
             self.map.drawn = Arc::new(map);
-            self.hover(None);
+            self.map.hovered = None;
+            self.point_at(self.map.pointer);
             changed = true;
         }
         if let Some(matches) = self.searcher.take() {
@@ -603,8 +606,13 @@ impl State {
         self.describe_pointed();
     }
 
-    /// Outlines an item in the map without rebuilding the view.
-    pub fn hover(&mut self, id: Option<NodeId>) {
+    /// Outlines what is under the pointer in the map without rebuilding the view.
+    pub fn point_at(&mut self, pointer: Option<(f32, f32)>) {
+        self.map.pointer = pointer;
+        self.hover(pointer.and_then(|(x, y)| self.map.drawn.at(x, y)));
+    }
+
+    fn hover(&mut self, id: Option<NodeId>) {
         if id == self.map.hovered && id.is_some() {
             return;
         }
