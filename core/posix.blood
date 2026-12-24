@@ -75,7 +75,7 @@ priv fn push_posix_entry(mut out: Listing, dir_path: [u8], dir_dev: u64, name: [
     if kind == MODE_FILE && st.allocated < st.size && flags & (FLAG_COMPRESSED | FLAG_OFFLINE) == 0 { flags = flags | FLAG_SPARSE }
     if is_dir && !is_link && flags & (FLAG_OFFLINE | FLAG_UNREADABLE) == 0 {
         out.dirs.push(DirJob {
-            parent: 0, path: [], posix_path: posix_child_path(dir_path, name), dev: dir_dev, node: out.entries.len().to_u32(), quiet: false
+            parent: 0, path: [], posix_path: posix_child_path(dir_path, name), dev: dir_dev, node: out.entries.len().to_u32(), refused: 0
         })
     }
     let name_off = out.names.len()

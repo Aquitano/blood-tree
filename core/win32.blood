@@ -64,6 +64,10 @@ priv const ATTRIBUTE_FLAGS: [(u32, u16); 9] = [
 ]
 priv const SECONDS_1601_TO_1970: u64 = 11_644_473_600
 
+/// A user may not change `C:\` and `C:\Users`, but most of what is below. Deeper down a refusal holds for
+/// everything inside, and asking there would only cost time.
+priv const MAX_REFUSED: u32 = 3
+
 priv const LIST_BUFFER_BYTES: u64 = 65536
 
 /// More workers than this only wait for each other inside the NTFS and antivirus drivers.
@@ -93,12 +97,13 @@ priv fn nt_path(root: str) -> str {
 
 priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kernel } {
     let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
-    let quiet = job.quiet
-    let handle = if quiet { open_file(job.parent, job.path, FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE) } else { 0 }
-    if handle != 0 { quiet = keep_access_time(handle) } else {
-        quiet = false
-        handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE)
+    let refused = job.refused
+    let handle: u64 = 0
+    if refused < MAX_REFUSED {
+        handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
+        refused = if handle != 0 && keep_access_time(handle) { 0 } else { refused + 1 }
     }
+    if handle == 0 { handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE) }
     drop_job(job)
     if handle == 0 { return out }
     let layout = WITH_FILE_ID
@@ -106,7 +111,7 @@ priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kerne
     loop {
         if Kernel.file_info(handle, layout.class, mut buf, LIST_BUFFER_BYTES.to_u32()) != 0 {
             started = true
-            parse_entries(buf, layout, handle, quiet, mut out)
+            parse_entries(buf, layout, handle, refused, mut out)
             continue
         }
         let error = Kernel.last_error()
@@ -142,7 +147,7 @@ priv fn open_file(parent: u64, path: [u16], access: u32) -> u64 needs { Kernel }
 }
 
 /// Reads one buffer of chained directory records.
-priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, quiet: bool, mut out: Listing) needs { Kernel } {
+priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, refused: u32, mut out: Listing) needs { Kernel } {
     let at: u64 = 0
     loop {
         let next = std.bytes.load_u32_le(buf, at).to_u64()
@@ -158,7 +163,7 @@ priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, quiet: bool,
             if is_dir && flags & FLAG_LINK == 0 {
                 let parent: u64 = 0
                 let _ = Kernel.duplicate(THIS_PROCESS, folder, THIS_PROCESS, mut parent, 0, 0, DUPLICATE_SAME_ACCESS)
-                out.dirs.push(DirJob { parent, path: utf16_nul(name), posix_path: std.bytes.Bytes.new(), dev: 0, node: out.entries.len().to_u32(), quiet })
+                out.dirs.push(DirJob { parent, path: utf16_nul(name), posix_path: std.bytes.Bytes.new(), dev: 0, node: out.entries.len().to_u32(), refused })
             }
             let size = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 40) }
             let allocated = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 48) }
