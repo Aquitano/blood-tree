@@ -3,6 +3,7 @@ name = "blood-tree-cli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "blood-tree command line"
 
 [[bin]]
 name = "bt"
@@ -20,6 +21,9 @@ owo-colors = "4"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

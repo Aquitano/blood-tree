@@ -177,6 +177,9 @@ fn app() -> App<State> {
 }
 
 fn main() {
+    // The number winresource gives the icon.
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     app().run();
 }
 

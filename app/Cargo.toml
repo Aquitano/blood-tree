@@ -3,6 +3,7 @@ name = "blood-tree"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "blood-tree"
 
 [dependencies]
 blood-tree-engine.workspace = true
@@ -15,6 +16,9 @@ streemap = "0.1.0"
 [features]
 # Per-stage frame timings for a live window: set RUNE_FRAME_LOG=frames.jsonl.
 profile = ["rune/frame-profile"]
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
