@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::ROOT;
 use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit, Menu, TextInput};
 
 use crate::format::{bytes, counted};
 use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, State, Tab};
@@ -33,6 +33,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     confirm_dialog(s, &k, &mut layer);
     speed_dialog(s, &k, &mut layer);
+    if let Some(request) = &s.popup {
+        let menu = Menu::from_popup_menu("popup", request, |s: &mut State, picked, tx: &mut Tx| {
+            s.popup = None;
+            tx.resolve_popup_menu(picked);
+        });
+        menu.build(&k, &mut layer);
+    }
     let root = col()
         .w_full()
         .h_full()
@@ -380,7 +387,7 @@ pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
     let file_manager = if cfg!(windows) { "Explorer" } else if cfg!(target_os = "macos") { "Finder" } else { "file manager" };
     let mut menu = PopupMenu::new()
         .item(item("open", several("Open", "Open # items"), "enter"))
-        .item(item("reveal", format!("Show in {file_manager}"), "cmd+e"));
+        .item(item("reveal", format!("Show in {file_manager}"), "mod+e"));
     if let Some(id) = selection.only() {
         menu = menu.item(PopupItem::new("terminal", "Open terminal here")).separator();
         if tree.is_dir(id) {
@@ -392,8 +399,8 @@ pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
             menu = menu.item(PopupItem::new("locate", "Show in folder list"));
         }
     }
-    menu = menu.separator().item(item("path", several("Copy path", "Copy # paths"), "cmd+c"));
-    if count == 1 {
+    menu = menu.separator().item(item("path", several("Copy path", "Copy # paths"), "mod+c"));
+    if count == 1 && cfg!(not(target_os = "linux")) {
         menu = menu.item(item("properties", "Properties".to_owned(), "alt+enter"));
     }
     let can_remove = selection.topmost(tree).into_iter().any(|id| s.can_remove(id));

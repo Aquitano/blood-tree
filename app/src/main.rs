@@ -173,6 +173,7 @@ fn app() -> App<State> {
         ..AppSpec::new("blood-tree", (1320.0, 820.0), State::new, view::view)
     })
     .wheel_glide(false)
+    .on_popup_menu(|s: &mut State, request, _| s.popup = Some(request))
 }
 
 fn main() {
@@ -300,6 +301,23 @@ mod tests {
         state.open_saved(saved);
         settle(&mut state, State::is_working);
         assert!(!state.can_remove(find(&state, "a.bin")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn menus_open_inside_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.bin"), vec![1u8; 4 << 20]).unwrap();
+        let mut rt = window(dir.path());
+        let (x, y) = rt.find("more").unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert!(rt.state.popup.is_some());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(0.1);
+        assert!(rt.state.popup.is_none());
     }
 
     #[cfg(target_os = "linux")]

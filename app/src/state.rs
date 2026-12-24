@@ -22,7 +22,7 @@ use blood_tree_engine::snapshot::{self, Change};
 use blood_tree_engine::volumes::{Volume, volumes};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::{Latest, Live, LiveText, Mods, TextEdit, Tx, Waker};
+use rune::{Latest, Live, LiveText, Mods, PopupMenuRequest, TextEdit, Tx, Waker};
 use rune_kit::list_nav::{TypeAhead, type_select};
 use rune_kit::{SortDir, TableState};
 
@@ -333,6 +333,8 @@ pub struct State {
     pub confirming: Option<Confirm>,
     /// A drive waiting for the user to choose between the fast and the normal scan.
     pub choosing: Option<PathBuf>,
+    /// The open menu on systems without menus of their own, such as Linux.
+    pub popup: Option<PopupMenuRequest>,
     returning: Option<Place>,
 
     sort: (SortBy, SortDir),
@@ -394,6 +396,7 @@ impl State {
             rescans_after_removal: false,
             confirming: None,
             choosing: None,
+            popup: None,
             returning: None,
             sort: (SortBy::Allocated, SortDir::Descending),
             expanded: HashSet::new(),
