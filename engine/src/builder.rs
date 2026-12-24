@@ -1,0 +1,176 @@
+//! Lays out files and folders that arrive in any order the way [`Tree`] needs them.
+
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+
+use crate::scan::{Flags, LayoutError, Node, NodeId, ROOT, Tree};
+
+struct Entry {
+    node: Node,
+    name_start: u32,
+    name_len: u16,
+    /// The totals in `node` are complete, so the children must not be added to them.
+    has_totals: bool,
+}
+
+pub(crate) struct Builder {
+    /// `node.parent` holds the parent's entry index until `finish`.
+    entries: Vec<Entry>,
+    names: String,
+}
+
+pub(crate) const TOP: usize = 0;
+
+impl Builder {
+    pub fn new() -> Builder {
+        let mut builder = Builder { entries: Vec::new(), names: String::new() };
+        builder.add_folder(TOP, "");
+        builder
+    }
+
+    /// Adds an item whose `node` already holds its final numbers.
+    pub fn add(&mut self, parent: usize, name: &str, node: Node) -> usize {
+        let name_start = self.names.len() as u32;
+        self.names.push_str(name);
+        let node = Node { parent: parent as u32, first_child: 0, child_count: 0, ..node };
+        self.entries.push(Entry { node, name_start, name_len: name.len() as u16, has_totals: true });
+        self.entries.len() - 1
+    }
+
+    /// Adds a folder whose totals are the sum of what ends up inside it.
+    pub fn add_folder(&mut self, parent: usize, name: &str) -> usize {
+        let at = self.add(parent, name, Node { flags: Flags::DIR, ..Node::default() });
+        self.entries[at].has_totals = false;
+        at
+    }
+
+    pub fn set_totals(&mut self, at: usize, node: Node) {
+        let entry = &mut self.entries[at];
+        entry.node = Node { parent: entry.node.parent, ..node };
+        entry.has_totals = true;
+    }
+
+    pub fn is_known(&self, at: usize) -> bool {
+        self.entries[at].has_totals
+    }
+
+    /// The folder that is the only thing inside `at`.
+    pub fn only_folder_in(&self, at: usize) -> Option<usize> {
+        let mut inside = (1..self.entries.len()).filter(|&i| self.entries[i].node.parent as usize == at);
+        let first = inside.next()?;
+        (inside.next().is_none() && self.entries[first].node.flags.has(Flags::DIR)).then_some(first)
+    }
+
+    fn name(&self, at: usize) -> &str {
+        let e = &self.entries[at];
+        &self.names[e.name_start as usize..e.name_start as usize + e.name_len as usize]
+    }
+
+    /// Entry indices grouped by parent, and where each parent's group starts.
+    fn by_parent(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut starts = vec![0u32; self.entries.len() + 1];
+        for e in &self.entries[1..] {
+            starts[e.node.parent as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut next = starts.clone();
+        let mut grouped = vec![0u32; self.entries.len() - 1];
+        for (at, e) in self.entries.iter().enumerate().skip(1) {
+            let slot = &mut next[e.node.parent as usize];
+            grouped[*slot as usize] = at as u32;
+            *slot += 1;
+        }
+        (grouped, starts)
+    }
+
+    /// Builds the tree below `top`, which becomes the root and is shown as `root`.
+    pub fn finish(self, top: usize, root: &Path) -> Result<Tree, LayoutError> {
+        let (grouped, starts) = self.by_parent();
+        let mut nodes = vec![Node { parent: u32::MAX, name_off: 0, name_len: 0, ..self.entries[top].node }];
+        let mut order = vec![top as u32];
+        let mut names = String::with_capacity(self.names.len());
+        let mut at = 0;
+        while at < order.len() {
+            let entry = order[at] as usize;
+            let children = &grouped[starts[entry] as usize..starts[entry + 1] as usize];
+            nodes[at].first_child = nodes.len() as u32;
+            nodes[at].child_count = children.len() as u32;
+            for &child in children {
+                let e = &self.entries[child as usize];
+                nodes.push(Node { parent: at as NodeId, name_off: names.len() as u32, name_len: e.name_len, ..e.node });
+                names.push_str(self.name(child as usize));
+            }
+            order.extend_from_slice(children);
+            at += 1;
+        }
+        for id in (1..nodes.len()).rev() {
+            let n = nodes[id];
+            let parent = n.parent as usize;
+            if self.entries[order[parent] as usize].has_totals {
+                continue;
+            }
+            let up = &mut nodes[parent];
+            up.files += n.files;
+            up.dirs += n.dirs + u32::from(n.flags.has(Flags::DIR));
+            up.modified = up.modified.max(n.modified);
+            if !n.flags.has(Flags::HARD_LINK) {
+                up.size += n.size;
+                up.allocated += n.allocated;
+            }
+        }
+        Tree::from_nodes(PathBuf::from(root), nodes, names)
+    }
+}
+
+impl Tree {
+    /// The path with a separator at its end.
+    pub(crate) fn folder_path(&self, id: NodeId) -> String {
+        let mut above: Vec<&str> = std::iter::successors(Some(id), |&up| self.parent(up)).map(|up| self.name(up)).collect();
+        let mut path = above.pop().unwrap_or_default().to_owned();
+        if !path.ends_with(MAIN_SEPARATOR) {
+            path.push(MAIN_SEPARATOR);
+        }
+        for name in above.into_iter().rev() {
+            path.push_str(name);
+            path.push(MAIN_SEPARATOR);
+        }
+        path
+    }
+
+    /// The folder at `path`, given in full or relative to the root, ignoring ASCII case.
+    pub fn find_path(&self, path: &Path) -> Option<NodeId> {
+        let root = Path::new(self.name(ROOT));
+        let mut wanted = path.components();
+        let mut start = root.components();
+        if path.has_root() {
+            for part in start.by_ref() {
+                let same = wanted.next()?.as_os_str().eq_ignore_ascii_case(part.as_os_str());
+                if !same {
+                    return None;
+                }
+            }
+        }
+        let mut at = ROOT;
+        for part in wanted.filter(|c| *c != std::path::Component::CurDir) {
+            at = self.children(at).find(|&c| part.as_os_str().eq_ignore_ascii_case(self.name(c)))?;
+        }
+        Some(at)
+    }
+
+    /// Copies one folder out as a tree of its own.
+    pub fn subtree(&self, folder: NodeId) -> Result<Tree, LayoutError> {
+        let mut builder = Builder::new();
+        builder.set_totals(TOP, *self.info(folder));
+        let mut pending = vec![(folder, TOP)];
+        while let Some((id, parent)) = pending.pop() {
+            for child in self.children(id) {
+                let at = builder.add(parent, self.name(child), *self.info(child));
+                if self.is_dir(child) {
+                    pending.push((child, at));
+                }
+            }
+        }
+        builder.finish(TOP, &self.path(folder))
+    }
+}
