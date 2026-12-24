@@ -29,7 +29,7 @@ pub struct DuplicateGroup {
 }
 
 impl DuplicateGroup {
-    fn new(tree: &Tree, mut ids: Vec<NodeId>) -> DuplicateGroup {
+    pub fn new(tree: &Tree, mut ids: Vec<NodeId>) -> DuplicateGroup {
         ids.sort_unstable();
         let allocated = || ids.iter().map(|&id| tree.allocated(id));
         let wasted = allocated().sum::<u64>() - allocated().max().unwrap_or(0);

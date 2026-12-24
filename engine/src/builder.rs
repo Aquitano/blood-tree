@@ -1,5 +1,6 @@
 //! Lays out files and folders that arrive in any order the way [`Tree`] needs them.
 
+use std::collections::HashSet;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use crate::scan::{Flags, LayoutError, Node, NodeId, ROOT, Tree};
@@ -172,5 +173,76 @@ impl Tree {
             }
         }
         builder.finish(TOP, &self.path(folder))
+    }
+
+    /// Copies the tree without `gone` and everything inside them, and lists the new id of each old one.
+    /// The root always stays.
+    pub fn without(&self, gone: &[NodeId]) -> Result<(Tree, Vec<Option<NodeId>>), LayoutError> {
+        let gone: HashSet<NodeId> = gone.iter().copied().collect();
+        let mut nodes = vec![*self.info(ROOT)];
+        nodes[0].child_count = 0;
+        let mut names = String::new();
+        let mut ids = vec![Some(ROOT)];
+        for id in self.ids().skip(1) {
+            let node = self.info(id);
+            // Folders come before what is in them, so the parent already has its new id.
+            let Some(parent) = ids[node.parent as usize] else {
+                ids.push(None);
+                continue;
+            };
+            if gone.contains(&id) {
+                ids.push(None);
+                let is_dir = u32::from(node.flags.has(Flags::DIR));
+                let bytes = if node.flags.has(Flags::HARD_LINK) { (0, 0) } else { (node.size, node.allocated) };
+                let mut above = Some(parent);
+                while let Some(at) = above {
+                    let folder = &mut nodes[at as usize];
+                    folder.files = folder.files.saturating_sub(node.files);
+                    folder.dirs = folder.dirs.saturating_sub(node.dirs + is_dir);
+                    folder.size = folder.size.saturating_sub(bytes.0);
+                    folder.allocated = folder.allocated.saturating_sub(bytes.1);
+                    above = (at != ROOT).then_some(folder.parent);
+                }
+                continue;
+            }
+            let new = nodes.len() as NodeId;
+            ids.push(Some(new));
+            let folder = &mut nodes[parent as usize];
+            if folder.child_count == 0 {
+                folder.first_child = new;
+            }
+            folder.child_count += 1;
+            nodes.push(Node { parent, first_child: 0, child_count: 0, name_off: names.len() as u32, ..*node });
+            names.push_str(self.name(id));
+        }
+        Ok((Tree::from_nodes(self.path(ROOT), nodes, names)?, ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::sample_tree;
+
+    #[test]
+    fn removed_items_leave_the_totals_above_them() {
+        let tree = sample_tree(
+            r#""C:\r\",100,16384,,16,3,2
+"C:\r\a\",80,12288,,16,2,1
+"C:\r\a\b\",50,8192,,16,1,0
+"C:\r\a\b\deep.bin",50,8192,,32,0,0
+"C:\r\a\next.bin",30,4096,,32,0,0
+"C:\r\last.bin",20,4096,,32,0,0"#,
+        );
+        let find = |tree: &Tree, name: &str| tree.ids().find(|&id| tree.name(id) == name);
+        let (b, deep, last) = (find(&tree, "b").unwrap(), find(&tree, "deep.bin").unwrap(), find(&tree, "last.bin").unwrap());
+
+        let (left, ids) = tree.without(&[deep, b]).unwrap();
+        assert_eq!((left.size(ROOT), left.allocated(ROOT), left.files(ROOT), left.info(ROOT).dirs), (50, 8192, 2, 1));
+        assert_eq!((ids[b as usize], ids[deep as usize]), (None, None));
+        assert_eq!(ids[last as usize], find(&left, "last.bin"));
+        let a = find(&left, "a").unwrap();
+        assert_eq!(left.children(a).map(|id| left.name(id)).collect::<Vec<_>>(), ["next.bin"]);
+        assert_eq!(left.size(a), 30);
     }
 }
