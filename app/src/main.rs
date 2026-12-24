@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use blood_tree_engine::report::Report;
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
-use state::{State, Tab};
+use state::{CONFIRM_BUTTON, State, Tab};
 
 const SANS: &str = if cfg!(windows) { "Segoe UI Variable Text, Segoe UI" } else { "system-ui, Inter" };
 
@@ -39,8 +39,8 @@ fn setup(s: &mut State, waker: Waker) {
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.confirming.is_some() {
         match event.key {
-            Key::Enter => s.confirm_removal(),
-            Key::Escape => s.confirming = None,
+            Key::Enter if tx.focused() == Some(CONFIRM_BUTTON) => s.confirm_removal(),
+            Key::Enter | Key::Escape => s.cancel_removal(),
             _ => return false,
         }
         return true;
@@ -91,7 +91,7 @@ fn on_command(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Function(5) => s.rescan(),
         Key::Command(c @ '1'..='5') => {
             s.open_tab(Tab::ALL[c as usize - '1' as usize]);
-            s.focus_list = true;
+            s.focus_list();
         }
         _ => return false,
     }
@@ -130,10 +130,11 @@ fn app() -> App<State> {
             if s.replaced {
                 tx.quit();
             }
-            if std::mem::take(&mut s.focus_list) {
-                tx.focus_when_shown(s.tab.table(), false);
-                if let Some(key) = s.cursor_key() {
-                    tx.scroll_into_view_in(s.tab.table(), key);
+            if let Some(key) = s.focus.take() {
+                let is_button = key == CONFIRM_BUTTON;
+                tx.focus_when_shown(key, is_button);
+                if let Some(row) = s.cursor_key().filter(|_| !is_button) {
+                    tx.scroll_into_view_in(key, row);
                 }
             }
             changed
@@ -310,8 +311,11 @@ mod tests {
         rt.state.zoom_to(inner);
         press(&mut rt, Key::Delete, Mods::NONE);
         assert_eq!(rt.state.confirming.as_ref().map(|c| c.ids.clone()), Some(vec![old]));
-        press(&mut rt, Key::Escape, Mods::NONE);
-        assert!(rt.state.confirming.is_none());
+        press(&mut rt, Key::Tab, shift);
+        press(&mut rt, Key::Enter, Mods::NONE);
+        assert!(rt.state.confirming.is_none() && !rt.state.is_leaving(old), "Enter on Cancel cancels");
+        press(&mut rt, Key::Down, Mods::NONE);
+        assert_ne!(rt.state.selection().only(), None, "the list has the keyboard again");
 
         // The recycle bin itself is the engine's business.
         fs::remove_dir_all(dir.path().join("old")).unwrap();

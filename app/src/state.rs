@@ -320,8 +320,8 @@ pub struct State {
     /// One for each tab.
     selections: [Selection; Tab::ALL.len()],
     typed: TypeAhead,
-    /// The open list should take the keyboard in the next frame.
-    pub focus_list: bool,
+    /// The element that should take the keyboard in the next frame.
+    pub focus: Option<&'static str>,
     /// Describes the item under the pointer, or the selected one, or the whole scan.
     pub pointed: LiveText,
     /// Items on their way to the recycle bin.
@@ -381,7 +381,7 @@ impl State {
             width: 0.0,
             selections: Default::default(),
             typed: TypeAhead::Idle,
-            focus_list: false,
+            focus: None,
             pointed: LiveText::new(""),
             leaving: Vec::new(),
             confirming: None,
@@ -546,7 +546,7 @@ impl State {
                     self.changes.reset_selection();
                     self.selections[Tab::Changes as usize].clear();
                     self.open_tab(Tab::Changes);
-                    self.focus_list = true;
+                    self.focus_list();
                 }
                 Outcome::Compared(Err(error)) => {
                     self.notice = None;
@@ -628,7 +628,7 @@ impl State {
                 self.rebuild_rows();
                 self.search_changed();
                 self.open_tab(self.tab);
-                self.focus_list = true;
+                self.focus_list();
                 // Not only for its tab: it also knows what must never be deleted.
                 if let Some(report) = self.report.clone() {
                     self.cleanup.worker.request(report, |r| r.suggestions());
@@ -657,6 +657,7 @@ impl State {
     fn find_duplicates(&mut self) {
         let Some(report) = self.report.clone() else { return };
         self.duplicates.reset(self.scan);
+        self.selections[Tab::Duplicates as usize].clear();
         let progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
         self.duplicate_progress = progress.clone();
         let (by, waker) = (self.match_by, self.waker.clone());
@@ -771,7 +772,7 @@ impl State {
         self.search = TextEdit::new(query);
         self.search_changed();
         self.open_tab(Tab::Files);
-        self.focus_list = true;
+        self.focus_list();
     }
 
     fn list_files(&mut self) {
@@ -788,6 +789,11 @@ impl State {
     }
 
     // Selection
+
+    /// Gives the keyboard to the open list.
+    pub fn focus_list(&mut self) {
+        self.focus = Some(self.tab.table());
+    }
 
     /// What is selected in the open list. The map, the status line and every action go by it.
     pub fn selection(&self) -> &Selection {
@@ -1005,7 +1011,7 @@ impl State {
         if self.tab != Tab::Folders {
             self.open_tab(Tab::Folders);
         }
-        self.focus_list = true;
+        self.focus_list();
         let key = item_key(self.scan, id);
         self.folders.reveal(key.clone(), tx);
         self.press_row(&key, mods);
@@ -1018,7 +1024,7 @@ impl State {
         if matches!(self.tab, Tab::Folders | Tab::Types | Tab::Changes) || !self.listed().contains(&id) {
             self.reveal_with(id, mods, tx);
         } else {
-            self.focus_list = true;
+            self.focus_list();
             let key = item_key(self.scan, id);
             self.table_mut().reveal(key.clone(), tx);
             self.press_row(&key, mods);
@@ -1257,6 +1263,7 @@ impl State {
             self.error = staying.first().and_then(|&id| self.reason_to_stay(id)).map(str::to_owned);
         } else {
             self.confirming = Some(Confirm { ids, staying: staying.len() });
+            self.focus = Some(CONFIRM_BUTTON);
         }
     }
 
@@ -1268,7 +1275,13 @@ impl State {
         self.duplicates.groups.iter().flatten().filter(|group| group.ids.iter().all(goes)).count()
     }
 
+    pub fn cancel_removal(&mut self) {
+        self.confirming = None;
+        self.focus_list();
+    }
+
     pub fn confirm_removal(&mut self) {
+        self.focus_list();
         let Some(Confirm { mut ids, .. }) = self.confirming.take() else { return };
         ids.retain(|&id| self.can_remove(id));
         let Some(report) = self.report.clone().filter(|_| !ids.is_empty()) else { return };
@@ -1351,6 +1364,9 @@ impl State {
         self.redraw_map();
     }
 }
+
+/// The key of the button that deletes.
+pub const CONFIRM_BUTTON: &str = "confirm-remove";
 
 pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 

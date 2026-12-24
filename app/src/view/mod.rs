@@ -12,7 +12,7 @@ use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, P
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::format::{bytes, counted};
-use crate::state::{BIN, Job, State, Tab};
+use crate::state::{BIN, CONFIRM_BUTTON, Job, State, Tab};
 use crate::{icons, theme};
 
 const TOP_BAR: f32 = 44.0;
@@ -183,9 +183,9 @@ fn top_bar(s: &State, k: &Kit) -> El {
 fn search_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
         Key::Escape if !s.search.text.is_empty() => s.search_for(String::new()),
-        Key::Escape => s.focus_list = true,
+        Key::Escape => s.focus_list(),
         Key::Enter | Key::Down => {
-            s.focus_list = true;
+            s.focus_list();
             s.move_to_first_row(tx);
         }
         _ => return false,
@@ -281,7 +281,7 @@ fn tabs(s: &State, k: &Kit) -> El {
             .press_on_down()
             .on_press(move |s: &mut State| {
                 s.open_tab(tab);
-                s.focus_list = true;
+                s.focus_list();
             })
             .child(text(tab.label()).font(if on { k.ty.ui_medium } else { k.ty.ui }).color(if on { k.c.text_base } else { k.c.text_muted }));
         if let Some(n) = badge {
@@ -444,13 +444,13 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             .pt(6.0)
             .gap(8.0)
             .child(spacer())
-            .child(Button::new("Cancel").on_press(|s: &mut State| s.confirming = None).build(k).key("confirm-cancel"))
+            .child(Button::new("Cancel").on_press(State::cancel_removal).build(k).key("confirm-cancel"))
             .child(
                 Button::new(format!("Move to {BIN}"))
                     .variant(ButtonVariant::Danger)
                     .on_press(|s: &mut State| s.confirm_removal())
                     .build(k)
-                    .key("confirm-remove"),
+                    .key(CONFIRM_BUTTON),
             ),
     );
     Dialog::new("confirm", format!("Move to {BIN}?"))
@@ -459,7 +459,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fit()
         .body_padded(true)
         .click_outside(true)
-        .on_close(|s: &mut State| s.confirming = None)
+        .on_close(State::cancel_removal)
         .child(body)
         .build(k, layer);
 }
