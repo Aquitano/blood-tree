@@ -328,6 +328,8 @@ pub struct State {
     pub pointed: LiveText,
     /// Items on their way to the recycle bin.
     leaving: Vec<NodeId>,
+    /// A scan during a removal could still count what is on its way out.
+    rescans_after_removal: bool,
     pub confirming: Option<Confirm>,
     returning: Option<Place>,
 
@@ -387,6 +389,7 @@ impl State {
             has_new_matches: false,
             pointed: LiveText::new(""),
             leaving: Vec::new(),
+            rescans_after_removal: false,
             confirming: None,
             returning: None,
             sort: (SortBy::Allocated, SortDir::Descending),
@@ -492,6 +495,10 @@ impl State {
 
     /// Scans the same folder again and then shows the same place.
     pub fn rescan(&mut self) {
+        self.rescans_after_removal = !self.leaving.is_empty();
+        if self.rescans_after_removal {
+            return;
+        }
         let Some(tree) = self.tree() else { return };
         let paths = |ids: &mut dyn Iterator<Item = NodeId>| ids.map(|id| tree.path(id)).collect();
         let place = Place {
@@ -536,7 +543,8 @@ impl State {
         while let Ok((scan, outcome)) = self.outcomes.1.try_recv() {
             changed = true;
             match outcome {
-                Outcome::Removed(_) | Outcome::Compared(_) if scan != self.scan => {}
+                Outcome::Removed(removed) if scan != self.scan => self.error = removed.error,
+                Outcome::Compared(_) if scan != self.scan => {}
                 Outcome::Removed(removed) => self.land_removal(*removed),
                 Outcome::Opened(Ok(())) | Outcome::Elevated(Err(ElevationError::Declined)) => {}
                 Outcome::Elevated(Ok(())) => self.replaced = true,
@@ -618,6 +626,7 @@ impl State {
                 self.duplicates.reset(self.scan);
                 self.cleanup.reset(self.scan);
                 self.comparison = None;
+                self.rescans_after_removal = false;
                 if self.tab == Tab::Changes {
                     self.tab = Tab::Folders;
                 }
@@ -1327,6 +1336,11 @@ impl State {
     fn replace_report(&mut self, report: Report, ids: &[Option<NodeId>]) {
         let listed = self.listed();
         let Some(old) = self.report.take() else { return };
+        if self.rescans_after_removal {
+            let error = self.error.take();
+            self.rescan();
+            self.error = error;
+        }
         let now = |id: NodeId| ids[id as usize];
         let first_gone = listed.iter().position(|&id| now(id).is_none()).unwrap_or(listed.len());
         let (before, after) = listed.split_at(first_gone);
