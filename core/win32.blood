@@ -11,7 +11,10 @@ priv shareable extern service Kernel {
     fn duplicate(from_process: u64, handle: u64, to_process: u64, mut copy: u64, access: u32, inherit: u32, options: u32) -> i32 = "NtDuplicateObject";
     fn file_info(handle: u64, class: u32, @ptr mut buf: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx";
     fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
-    fn read_file(handle: u64, @ptr mut buf: [u8], size: u32, mut done: u32, mut position: Overlapped) -> i32 = "ReadFile";
+    fn read_file(handle: u64, @ptr mut buf: [u8], size: u32, done: u64, request: u64) -> i32 = "ReadFile";
+    fn create_event(security: u64, manual_reset: i32, signaled: i32, name: u64) -> u64 = "CreateEventW";
+    /// Returns once the read is over when `wait` is not 0.
+    fn read_result(handle: u64, request: u64, mut done: u32, wait: i32) -> i32 = "GetOverlappedResult";
     fn file_size(handle: u64, mut size: u64) -> i32 = "GetFileSizeEx";
     fn control(handle: u64, code: u32, @ptr input: [u8], input_size: u32, @ptr mut output: [u8], output_size: u32, mut written: u32, overlapped: u64) -> i32 = "DeviceIoControl";
     fn disk_space(@ptr path: [u16], mut free_to_caller: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
@@ -23,10 +26,6 @@ priv shareable extern service Kernel {
 @derive(Copy)
 priv struct IoStatus { status: u64, information: u64 }
 
-@repr(C)
-@derive(Copy)
-priv struct Overlapped { status: u64, information: u64, offset: u64, event: u64 }
-
 priv const FILE_LIST_DIRECTORY: u32 = 0x1
 priv const FILE_READ_ATTRIBUTES: u32 = 0x80
 priv const SYNCHRONIZE: u32 = 0x10_0000
@@ -36,6 +35,9 @@ priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
 priv const GENERIC_READ: u32 = 0x8000_0000
 /// Skips the system cache, which needs whole pages in memory and on disk.
 priv const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000
+/// Lets several threads read through one handle at the same time.
+priv const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000
+priv const ERROR_IO_PENDING: u32 = 997
 priv const NT_SYNCHRONOUS: u32 = 0x20
 /// Uses the backup privilege when the process holds it.
 priv const NT_FOR_BACKUP: u32 = 0x4000

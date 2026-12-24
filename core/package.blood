@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "bt_*", "memmove", "NtOpenFile", "NtDuplicateObject", "CreateFileW", "GetFileInformationByHandleEx",
-            "DeviceIoControl", "GetDiskFreeSpaceExW", "CloseHandle", "GetLastError", "ReadFile", "GetFileSizeEx",
+            "DeviceIoControl", "GetDiskFreeSpaceExW", "CloseHandle", "GetLastError", "ReadFile", "CreateEventW", "GetOverlappedResult", "GetFileSizeEx",
             "getattrlistbulk",
         ]
         windows: Link { libs: ["ntdll"] }

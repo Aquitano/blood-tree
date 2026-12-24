@@ -29,26 +29,39 @@ priv struct Mft {
 }
 
 /// Page-aligned memory, as unbuffered reads need it.
-priv struct Pages { bytes: Vec<u8>, from: u64 }
+priv struct Pages {
+    bytes: Vec<u8>
+    from: u64
+    /// An `OVERLAPPED`, which Windows uses until a read is over: two words of its own, offset and event.
+    request: Vec<u64>
+}
 
 priv fn new_pages(size: u64) -> Pages needs { Kernel } {
     let bytes: Vec<u8> = Vec.zeroed_u8(size + PAGE)
     let from = (PAGE - Kernel.address_bytes(bytes, bytes, 0).raw() % PAGE) % PAGE
-    Pages { bytes: move bytes, from }
+    Pages { bytes: move bytes, from, request: [0, 0, 0, 0] }
 }
 
 priv fn open_source(path: [u16]) -> u64 needs { Kernel } {
-    let handle = Kernel.create_file(path, GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
+    let handle = Kernel.create_file(path, GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, 0)
     if handle == std.u64.MAX { 0 } else { handle }
 }
 
 /// Reads `size` bytes from `offset` into `pages` at `into`. The end of a file may fall inside the last page.
 priv fn read_pages(handle: u64, offset: u64, mut pages: Pages, into: u64, size: u64) -> bool needs { Kernel } {
     let whole = (size + PAGE - 1) / PAGE * PAGE
-    let done: u32 = 0
-    let position = Overlapped { status: 0, information: 0, offset, event: 0 }
+    let event = Kernel.create_event(0, 1, 0, 0)
+    if event == 0 { return false }
+    pages.request[2] = offset
+    pages.request[3] = event
+    let request = Kernel.address_words(pages.request, pages.request, 0).raw()
     let from = pages.from + into
-    Kernel.read_file(handle, mut pages.bytes.slice_mut(from, from + whole), whole.to_u32(), mut done, mut position) != 0 && done >= size
+    let done: u32 = 0
+    let started = Kernel.read_file(handle, mut pages.bytes.slice_mut(from, from + whole), whole.to_u32(), 0, request) != 0
+        || Kernel.last_error() == ERROR_IO_PENDING
+    let fine = started && Kernel.read_result(handle, request, mut done, 1) != 0
+    let _ = Kernel.close(event)
+    fine && done >= size
 }
 
 /// `None` when `path` cannot be read or holds nothing this reader understands.
