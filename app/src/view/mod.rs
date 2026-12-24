@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::ROOT;
-use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::format::{bytes, counted};
@@ -140,7 +140,11 @@ fn top_bar(s: &State, k: &Kit) -> El {
             }
         });
     if !s.search.text.is_empty() {
-        search = search.clear_button();
+        search = search.clear_button().on_action(|s: &mut State, tx| {
+            s.search = TextEdit::default();
+            s.search_changed();
+            tx.focus("search", true);
+        });
     }
 
     row()

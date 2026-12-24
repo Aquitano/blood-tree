@@ -322,6 +322,8 @@ pub struct State {
     typed: TypeAhead,
     /// The element that should take the keyboard in the next frame.
     pub focus: Option<&'static str>,
+    /// The search has a new answer, which is to be read from the top.
+    pub has_new_matches: bool,
     /// Describes the item under the pointer, or the selected one, or the whole scan.
     pub pointed: LiveText,
     /// Items on their way to the recycle bin.
@@ -382,6 +384,7 @@ impl State {
             selections: Default::default(),
             typed: TypeAhead::Idle,
             focus: None,
+            has_new_matches: false,
             pointed: LiveText::new(""),
             leaving: Vec::new(),
             confirming: None,
@@ -564,6 +567,7 @@ impl State {
         if let Some(matches) = self.searcher.take() {
             self.matches = Some(matches);
             self.list_files();
+            self.has_new_matches = true;
             self.redraw_map();
             changed = true;
         }
@@ -760,6 +764,7 @@ impl State {
                 self.searcher.cancel();
                 self.matches = None;
                 self.list_files();
+                self.has_new_matches = true;
                 self.redraw_map();
             }
             Ok(query) => self.searcher.request((report, query), |(r, q)| r.search(&q, SEARCH_LIMIT)),

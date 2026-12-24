@@ -130,6 +130,12 @@ fn app() -> App<State> {
             if s.replaced {
                 tx.quit();
             }
+            // Else the list would keep the row that was on top in its place.
+            if std::mem::take(&mut s.has_new_matches)
+                && let Some(first) = s.match_keys.first()
+            {
+                tx.scroll_into_view_in(Tab::Files.table(), first.as_str());
+            }
             if let Some(key) = s.focus.take() {
                 let is_button = key == CONFIRM_BUTTON;
                 tx.focus_when_shown(key, is_button);
