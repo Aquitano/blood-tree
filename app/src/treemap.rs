@@ -252,6 +252,12 @@ impl Highlighter<'_> {
     }
 }
 
+/// What a folder too small to divide mostly holds: the largest file in the largest folder, all the way down.
+fn main_file(report: &Report, id: NodeId) -> NodeId {
+    let largest = |&at: &NodeId| report.tree.is_dir(at).then(|| report.children_by_size(at).first().copied()).flatten();
+    std::iter::successors(Some(id), largest).last().unwrap_or(id)
+}
+
 fn paint(report: &Report, map: &Treemap, request: &MapRequest, width: usize, height: usize) -> Vec<u8> {
     let scale = request.scale;
     let mut rgba = vec![0u8; width * height * 4];
@@ -276,10 +282,11 @@ fn paint(report: &Report, map: &Treemap, request: &MapRequest, width: usize, hei
     let highlighter = Highlighter { report, highlight: request.highlight.as_ref() };
     for tile in &map.tiles {
         let (x0, y0, x1, y1) = bounds(tile);
-        let node = report.tree.info(tile.id);
+        let shown = main_file(report, tile.id);
+        let node = report.tree.info(shown);
         let color = match request.color_by {
-            _ if report.tree.is_dir(tile.id) => theme::kind(Kind::Other),
-            ColorBy::Type => theme::kind(Kind::of(report.tree.name(tile.id))),
+            _ if report.tree.is_dir(shown) => theme::kind(Kind::Other),
+            ColorBy::Type => theme::kind(Kind::of(report.tree.name(shown))),
             ColorBy::Age if node.modified == 0 => theme::kind(Kind::Other),
             ColorBy::Age => theme::age(request.now.saturating_sub(node.modified) as f32 / 86_400.0),
         };
