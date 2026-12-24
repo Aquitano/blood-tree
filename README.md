@@ -7,7 +7,7 @@ Shows which files and folders use the space on a disk. There is a window (`blood
 | System | State |
 | --- | --- |
 | Windows | the window and `bt` are tested |
-| Linux | the scanner and `bt` are tested, the window has not been tried |
+| Linux | tested on Ubuntu 24.04 in a container: `bt`, and the window on X11 and Wayland with software drawing. Not tried on a real desktop or graphics card |
 | macOS | the code is written, but has never been run |
 
 - `core/` is the scanner, written in [Blood](https://blood-lang.org).
@@ -29,6 +29,15 @@ mise run bt C:\Users
 mise run test
 ```
 
+On Ubuntu 24.04, `bt` needs the first line to build. The window needs the second line to run, but not to build:
+
+```
+sudo apt install git build-essential clang lld
+sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libvulkan1 mesa-vulkan-drivers xdg-desktop-portal
+```
+
+The dialogs for choosing a folder and saving a file come from the desktop through `xdg-desktop-portal`, which also needs the backend for your desktop, for example `xdg-desktop-portal-gnome`.
+
 ## Use the window
 
 The lists work like Explorer. The map and the status line show what is selected in the open list, and every action takes the whole selection.
@@ -45,7 +54,7 @@ The lists work like Explorer. The map and the status line show what is selected 
 | --- | --- |
 | Enter | opens what is selected |
 | Delete | asks, then moves what is selected to the recycle bin |
-| Ctrl+C, Ctrl+E, Alt+Enter | copies the paths, shows the items in Explorer, shows the properties |
+| Ctrl+C, Ctrl+E, Alt+Enter | copies the paths, shows the items in Explorer or the file manager, shows the properties (not on Linux) |
 | Ctrl+A | selects the contents of the current folder, or all listed files |
 | Left, Right | closes and opens a folder in the list |
 | Letters | jump to a name |

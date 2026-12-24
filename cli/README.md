@@ -71,6 +71,8 @@ Words that need no quoting in a shell:
 | `empty:folder`, `empty:file` | folders with nothing in them, files of 0 bytes |
 | `name:`, `path:`, `regex:` | the same as above, spelled out |
 
+Paths in a search are written the way the system `bt` runs on writes them. In a scan from Windows that you open on Linux, search for `in:C:/Users`.
+
 A folder's size is the size of everything in it. A regular expression looks at the path only when it contains a separator, which is written `\\`. WizTree switches to the path for any backslash, so `/^a.*\.pl$` finds nothing there and works here.
 
 ## JSON
