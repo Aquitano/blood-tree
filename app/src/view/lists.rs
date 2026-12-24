@@ -166,7 +166,7 @@ fn path_cell(path: String, k: &Kit) -> Cell {
 
 pub fn files(s: &State, k: &Kit) -> El {
     let summary = match (&s.search_error, &s.matches) {
-        (Some(error), _) => text(error.clone()).font(k.ty.small).color(k.c.danger.fg),
+        (Some(error), _) => text(error.clone()).font(k.ty.small).color(k.c.danger.fg).truncate(),
         (None, Some(m)) => {
             let shown = if m.ids.len() < m.total { format!(", showing the largest {}", count(m.ids.len() as u64)) } else { String::new() };
             text(format!("{} using {}{shown}", counted(m.total as u64, "match").replace("matchs", "matches"), bytes(m.bytes)))
@@ -184,8 +184,8 @@ pub fn files(s: &State, k: &Kit) -> El {
     )
     .name("Files")
     .style(theme::table(k))
-    .column(TableColumn::new("name", "Name").flex(1.0).min(160.0).sortable())
-    .column(TableColumn::new("folder", "Folder").flex(1.0).min(140.0).sortable())
+    .column(TableColumn::new("name", "Name").flex(1.0).min(150.0).sortable())
+    .column(TableColumn::new("folder", "Folder").flex(1.0).min(125.0).sortable())
     .column(number("Size", "allocated", 82.0).sortable())
     .column(number("Modified", "modified", 88.0).sortable())
     .cell(move |s: &State, i, column| {

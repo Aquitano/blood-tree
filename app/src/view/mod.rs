@@ -118,6 +118,7 @@ fn top_bar(s: &State, k: &Kit) -> El {
         .role("button")
         .label("Choose another drive or folder")
         .focusable(true)
+        .shrink()
         .h(30.0)
         .px(8.0)
         .gap(8.0)
