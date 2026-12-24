@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::ROOT;
-use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::format::{bytes, counted};
@@ -72,7 +72,7 @@ fn results(s: &State, k: &Kit) -> El {
         Tab::CleanUp => lists::cleanup(s, k),
         Tab::Changes => lists::changes(s, k),
     };
-    let left = col().key("lists").grow(s.split).min_w(320.0).h_full().child(tabs(s, k)).child(line(k)).child(list);
+    let left = col().key("lists").grow(s.split).min_w(320.0).h_full().on_key_preview(list_key).child(tabs(s, k)).child(line(k)).child(list);
     let right = col().key("map-side").grow(1.0 - s.split).min_w(240.0).h_full().child(map::header(s, k)).child(line(k)).child(map::map(s, k));
     let divider = el()
         .key("divider")
@@ -85,6 +85,8 @@ fn results(s: &State, k: &Kit) -> El {
             if drag.phase == Phase::Down {
                 drag.data = s.split;
             }
+            // The map hears of the pointer during the drag, but not that it left.
+            s.point_at(None);
             s.set_widths(s.width, (drag.data + drag.dx / s.width.max(1.0)).clamp(0.25, 0.75));
         });
     col()
@@ -95,6 +97,15 @@ fn results(s: &State, k: &Kit) -> El {
         .child(row().w_full().grow(1.0).min_h(0.0).child(left).child(divider).child(right))
         .child(line(k))
         .child(status(s, k))
+}
+
+/// The table only reports a move, so End on the last row would leave several rows selected.
+fn list_key(s: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
+    let moves = matches!(event.key, Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+    if moves && event.mods == Mods::NONE {
+        s.select_current_only();
+    }
+    false
 }
 
 fn top_bar(s: &State, k: &Kit) -> El {

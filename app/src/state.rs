@@ -937,6 +937,14 @@ impl State {
         self.describe_pointed();
     }
 
+    pub fn select_current_only(&mut self) {
+        let selection = &mut self.selections[self.tab as usize];
+        if let Some(id) = selection.current().filter(|_| selection.len() > 1) {
+            selection.pick(id, Mods::NONE, &[]);
+            self.redraw_map();
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         self.selections[self.tab as usize].clear();
         self.table_mut().reset_selection();

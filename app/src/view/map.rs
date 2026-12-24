@@ -46,6 +46,8 @@ pub fn header(s: &State, k: &Kit) -> El {
                 .font(if current { k.ty.ui_medium } else { k.ty.ui })
                 .color(if current { k.c.text_base } else { k.c.text_muted })
                 .truncate_middle()
+                // The folder that is shown gives up its name last.
+                .shrink_by(if current { 0.05 } else { 1.0 })
                 .on_press(move |s: &mut State| s.zoom_to(id)),
         );
     }
