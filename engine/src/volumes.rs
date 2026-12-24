@@ -268,6 +268,10 @@ mod platform {
     }
 
     fn measure(mount: &Mount) -> Option<Volume> {
+        // Containers mount single files, such as /etc/hosts.
+        if mount.root.is_file() {
+            return None;
+        }
         let path = CString::new(mount.root.as_os_str().as_bytes()).ok()?;
         let mut stat = MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: `path` is NUL-terminated and `stat` is only read after the call filled it.
