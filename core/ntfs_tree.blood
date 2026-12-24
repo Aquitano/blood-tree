@@ -87,20 +87,19 @@ priv fn apply_extensions(mut chunks: Vec<Chunk>) {
 
 /// Maps every record number to its folder, or to `NO_PARENT` for files and free records.
 priv fn find_folders(chunks: Vec<Chunk>, mut folders: Vec<Folder>) -> Vec<u32> {
-    let count: u64 = 0
-    for c in chunks { count += c.records.len() }
-    let folder_of: Vec<u32> = Vec.with_capacity(count)
+    let count = chunks[chunks.len() - 1].first + chunks[chunks.len() - 1].records.len()
+    let folder_of: Vec<u32> = Vec.filled(count, NO_PARENT)
     for c in chunks {
-        for r in c.records {
-            if r.flags & (RECORD_LIVE | FLAG_DIR) != RECORD_LIVE | FLAG_DIR {
-                folder_of.push(NO_PARENT)
-            } else if folder_of.len() == ROOT_RECORD.to_u64() {
+        for i in 0..c.records.len() {
+            let r = c.records[i]
+            if r.flags & (RECORD_LIVE | FLAG_DIR) != RECORD_LIVE | FLAG_DIR { continue }
+            let number = c.first + i
+            if number == ROOT_RECORD.to_u64() {
                 folders[ROOT_FOLDER.to_u64()].sequence = r.sequence
-                folder_of.push(ROOT_FOLDER)
+                folder_of[number] = ROOT_FOLDER
             } else {
-                let number = folder_of.len().to_u32()
-                folder_of.push(folders.len().to_u32())
-                folders.push(new_folder(number, r.sequence))
+                folder_of[number] = folders.len().to_u32()
+                folders.push(new_folder(number.to_u32(), r.sequence))
             }
         }
     }

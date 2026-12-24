@@ -18,6 +18,7 @@ priv const ATTRIBUTE_STANDARD: u32 = 0x10
 priv const ATTRIBUTE_LIST: u32 = 0x20
 priv const ATTRIBUTE_NAME: u32 = 0x30
 priv const ATTRIBUTE_DATA: u32 = 0x80
+priv const ATTRIBUTE_BITMAP: u32 = 0xB0
 priv const ATTRIBUTE_REPARSE: u32 = 0xC0
 priv const ATTRIBUTE_END: u32 = 0xFFFF_FFFF
 

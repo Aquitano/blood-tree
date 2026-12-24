@@ -18,6 +18,8 @@ priv struct Mft {
     record: u64
     records: u64
     extents: Vec<Extent>
+    /// NTFS's own list of used records, one bit each, or empty when it is not known.
+    used: Vec<u8>
     chunks: Vec<Chunk>
     /// The names of every chunk, which `FileName.name_off` counts from.
     names: std.bytes.Bytes
@@ -63,7 +65,7 @@ priv fn locate_mft(handle: u64) -> Option<Mft> needs { Kernel } {
     let pages = new_pages(PAGE)
     if !read_pages(handle, 0, mut pages, 0, SECTOR) { return .None }
     let start = pages.bytes.view_range(pages.from, pages.from + PAGE)
-    let mft = Mft { path: [], cluster: 0, record: 0, records: 0, extents: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    let mft = Mft { path: [], cluster: 0, record: 0, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
     if start[0..4].eq(b"FILE") {
         let size: u64 = 0
         mft.record = std.bytes.load_u32_le(start, 28).to_u64()
@@ -82,8 +84,24 @@ priv fn locate_mft(handle: u64) -> Option<Mft> needs { Kernel } {
     let .Some(first) = load_record(handle, g.mft_at, g.record) else { return .None }
     let .Some(bytes) = map_table(handle, first, mut mft) else { return .None }
     mft.records = bytes / g.record
+    mft.used = load_bitmap(handle, first, mft)
     checked_mft(move mft)
 }
+
+/// Empty when the bitmap is out of reach or cannot be right, and then every record is read.
+priv fn load_bitmap(handle: u64, first: [u8], mft: Mft) -> Vec<u8> needs { Kernel } {
+    let at = first_attribute(first)
+    while next_attribute(first, mut at) is .Some(a) {
+        if a.kind != ATTRIBUTE_BITMAP || a.named { continue }
+        let written = if a.resident { std.u64.MAX } else { std.bytes.load_u64_le(first, a.from + 56) }
+        let .Some(bits) = load_value(handle, first, a, mft.cluster, MAX_RECORDS / 8) else { return [] }
+        let covers = std.num.min(written, bits.len()) * 8 >= mft.records
+        return if covers && mft.records > ROOT_RECORD && is_used(bits, ROOT_RECORD.to_u64()) { move bits } else { [] }
+    }
+    []
+}
+
+priv fn is_used(bits: [u8], number: u64) -> bool { bits[number / 8] >> (number % 8).to_u8() & 1 != 0 }
 
 /// Refuses a table without a root folder and one too long for 32-bit ids.
 priv fn checked_mft(move mft: Mft) -> Option<Mft> {
@@ -124,7 +142,7 @@ priv fn map_table(handle: u64, first: [u8], mut mft: Mft) -> Option<u64> needs {
     let at = first_attribute(first)
     while next_attribute(first, mut at) is .Some(a) {
         if a.kind == ATTRIBUTE_LIST {
-            let .Some(bytes) = load_value(handle, first, a, mft.cluster) else { return .None }
+            let .Some(bytes) = load_value(handle, first, a, mft.cluster, MAX_LIST_BYTES) else { return .None }
             list = move bytes
         } else if a.kind == ATTRIBUTE_DATA && !a.named {
             if a.resident { return .None }
@@ -183,10 +201,10 @@ priv fn record_offset(mft: Mft, number: u64) -> Option<u64> {
 }
 
 /// Reads an attribute's value wherever it is stored.
-priv fn load_value(handle: u64, record: [u8], a: Attribute, cluster: u64) -> Option<Vec<u8>> needs { Kernel } {
+priv fn load_value(handle: u64, record: [u8], a: Attribute, cluster: u64, max: u64) -> Option<Vec<u8>> needs { Kernel } {
     if a.resident { return .Some(resident_value(record, a).to_vec()) }
     let size = std.bytes.load_u64_le(record, a.from + 48)
-    if size > MAX_LIST_BYTES { return .None }
+    if size > max { return .None }
     let out: Vec<u8> = []
     let at = first_run(record, a)
     let position: u64 = 0
@@ -260,11 +278,22 @@ priv fn read_chunks(mft: Mft, next: std.sync.Atomic<u64>, deadline: u64) -> Opti
         let first = next.fetch_add(1, std.sync.Ordering.Relaxed) * RECORDS_PER_CHUNK
         if first >= mft.records { break }
         let count = std.num.min(RECORDS_PER_CHUNK, mft.records - first)
-        fine = read_records(handle, mft, first, count, mut pages)
-        if fine { out.push(decode_chunk(mft, first, count, mut pages)) }
+        let (from, to) = used_range(mft, first, count)
+        fine = read_records(handle, mft, first + from, to - from, mut pages)
+        if fine { out.push(decode_chunk(mft, first, count, from, to, mut pages)) }
     }
     let _ = Kernel.close(handle)
     if fine { .Some(move out) } else { .None }
+}
+
+/// The part of a chunk that holds every used record, starting on a whole page.
+priv fn used_range(mft: Mft, first: u64, count: u64) -> (u64, u64) {
+    if mft.used.is_empty() { return (0, count) }
+    let from: u64 = 0
+    while from < count && !is_used(mft.used, first + from) { from += 1 }
+    let to = count
+    while to > from && !is_used(mft.used, first + to - 1) { to -= 1 }
+    if from == to { (0, 0) } else { (from - from % (PAGE / mft.record), to) }
 }
 
 priv fn read_records(handle: u64, mft: Mft, first: u64, count: u64, mut pages: Pages) -> bool needs { Kernel } {
@@ -285,11 +314,17 @@ priv fn read_records(handle: u64, mft: Mft, first: u64, count: u64, mut pages: P
     into == wanted
 }
 
-priv fn decode_chunk(mft: Mft, first: u64, count: u64, mut pages: Pages) -> Chunk {
-    let out = Chunk { first, records: Vec.with_capacity(count), links: [], names: std.bytes.Bytes.new(), extensions: [] }
-    for i in 0..count {
-        let from = pages.from + i * mft.record
-        read_record(mut pages.bytes.slice_mut(from, from + mft.record), (first + i).to_u32(), mft.cluster, mut out)
+/// `pages` holds the records `from..to` of the chunk. The others are free, and a chunk without any
+/// used record stays empty.
+priv fn decode_chunk(mft: Mft, first: u64, count: u64, from: u64, to: u64, mut pages: Pages) -> Chunk {
+    let out = Chunk { first, records: [], links: [], names: std.bytes.Bytes.new(), extensions: [] }
+    if from == to { return out }
+    out.records.reserve(count)
+    for _ in 0..from { out.records.push(FREE_RECORD) }
+    for i in from..to {
+        let at = pages.from + (i - from) * mft.record
+        read_record(mut pages.bytes.slice_mut(at, at + mft.record), (first + i).to_u32(), mft.cluster, mut out)
     }
+    for _ in to..count { out.records.push(FREE_RECORD) }
     out
 }
