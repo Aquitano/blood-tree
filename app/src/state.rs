@@ -1354,24 +1354,31 @@ impl State {
 
 pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
-/// Moves items to the recycle bin and looks at the disk for what really went.
+/// Moves items to the recycle bin. The answer goes by what is on the disk afterwards, because the system
+/// may move some items and refuse others.
 fn remove(report: &Report, ids: Vec<NodeId>) -> Removed {
     let paths: Vec<PathBuf> = ids.iter().map(|&id| report.tree.path(id)).collect();
-    let error = actions::trash(&paths).err().map(|error| error.to_string());
-    without_missing(report, ids, error)
+    let _ = actions::trash(&paths);
+    without_missing(report, ids)
 }
 
 /// The scan without those of the items that are no longer on the disk.
-pub fn without_missing(report: &Report, ids: Vec<NodeId>, error: Option<String>) -> Removed {
-    let paths: Vec<PathBuf> = ids.iter().map(|&id| report.tree.path(id)).collect();
-    let is_gone = |path: &PathBuf| path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-    let gone: Vec<NodeId> = ids.into_iter().zip(&paths).filter(|(_, path)| is_gone(path)).map(|(id, _)| id).collect();
+pub fn without_missing(report: &Report, ids: Vec<NodeId>) -> Removed {
+    let count = ids.len();
+    let is_gone = |&id: &NodeId| report.tree.path(id).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let (gone, stayed): (Vec<NodeId>, Vec<NodeId>) = ids.into_iter().partition(is_gone);
+    let who = match stayed.as_slice() {
+        [] => None,
+        [one] => Some(report.tree.name(*one).to_owned()),
+        several => Some(format!("{} of {}", several.len(), counted(count as u64, "item"))),
+    };
+    let error = who.map(|who| format!("{who} could not be moved to the {BIN}. A program may still use it, or it takes administrator rights."));
     if gone.is_empty() {
         return Removed { gone, left: None, error };
     }
     match report.tree.without(&gone) {
-        Ok((tree, new_ids)) => Removed { gone, left: Some((Report::new(tree), new_ids)), error },
-        Err(broken) => Removed { gone, left: None, error: error.or(Some(format!("Rescan to update the lists. {broken}"))) },
+        Ok((tree, ids)) => Removed { gone, left: Some((Report::new(tree), ids)), error },
+        Err(broken) => Removed { gone, left: None, error: Some(format!("Rescan to update the lists. {broken}")) },
     }
 }
 

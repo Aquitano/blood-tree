@@ -301,7 +301,7 @@ fn status(s: &State, k: &Kit) -> El {
     let mut bar = row().key("status").w_full().h(STATUS).px(EDGE).gap(14.0).items_center().fill(theme::chrome(k));
     let Some(report) = &s.report else { return bar };
     if let Some(error) = &s.error {
-        return bar.child(text(error.clone()).font(small).color(k.c.danger.fg)).child(spacer()).child(
+        return bar.child(text(error.clone()).grow(1.0).min_w(0.0).font(small).color(k.c.danger.fg).truncate()).child(
             Button::new("Dismiss").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.error = None).build(k).key("dismiss"),
         );
     }

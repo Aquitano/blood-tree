@@ -174,6 +174,10 @@ mod tests {
     fn window(root: &Path) -> Runtime<State> {
         let mut rt = app().headless_runtime((1000.0, 700.0), Env { system_dark: true, scale: 1.0 });
         rt.state.finish(Report::scan(root, |_| true).map_err(|e| e.to_string()), Duration::ZERO);
+        // The map is asked for once the layout has given it a size, which takes a frame or two.
+        while rt.state.map.size.0 == 0.0 {
+            rt.frame(1.0 / 60.0);
+        }
         rest(&mut rt);
         rt
     }
@@ -312,7 +316,7 @@ mod tests {
         // The recycle bin itself is the engine's business.
         fs::remove_dir_all(dir.path().join("old")).unwrap();
         let report = rt.state.report.clone().unwrap();
-        rt.state.land_removal(state::without_missing(&report, vec![old, w], Some("w.log is in use".into())));
+        rt.state.land_removal(state::without_missing(&report, vec![old, w]));
         rest(&mut rt);
 
         let s = &rt.state;
@@ -323,6 +327,6 @@ mod tests {
         assert_eq!(s.map.root, ROOT, "the folder it showed is gone");
         assert!(s.selection().is_empty() && s.map.drawn.tile(find(s, "z.log")).is_some());
         assert_eq!(s.selection().current(), Some(find(s, "keep")), "the keyboard goes on from the next row");
-        assert_eq!(s.error.as_deref(), Some("w.log is in use"));
+        assert!(s.error.as_deref().is_some_and(|error| error.starts_with("w.log could not be moved")));
     }
 }
