@@ -1,0 +1,20 @@
+[package]
+name = "blood-tree"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blood-tree-engine.workspace = true
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["table"] }
+dirs = "6"
+jiff = "0.2"
+streemap = "0.1.0"
+
+[features]
+# Per-stage frame timings for a live window: set RUNE_FRAME_LOG=frames.jsonl.
+profile = ["rune/frame-profile"]
+
+[dev-dependencies]
+tempfile = "3"
