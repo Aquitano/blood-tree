@@ -76,6 +76,7 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     Name,
+    Folder,
     Allocated,
     Files,
     Modified,
@@ -85,6 +86,7 @@ impl SortBy {
     pub fn column(self) -> &'static str {
         match self {
             SortBy::Name => "name",
+            SortBy::Folder => "folder",
             SortBy::Allocated => "allocated",
             SortBy::Files => "files",
             SortBy::Modified => "modified",
@@ -92,7 +94,7 @@ impl SortBy {
     }
 
     fn from_column(column: &str) -> SortBy {
-        [SortBy::Name, SortBy::Files, SortBy::Modified]
+        [SortBy::Name, SortBy::Folder, SortBy::Files, SortBy::Modified]
             .into_iter()
             .find(|by| by.column() == column)
             .unwrap_or(SortBy::Allocated)
@@ -335,7 +337,10 @@ pub struct State {
     pub search: TextEdit,
     pub search_error: Option<String>,
     pub matches: Option<Matches>,
+    /// What the Files tab lists, from top to bottom.
+    files_listed: Vec<NodeId>,
     pub match_keys: Vec<String>,
+    file_sort: (SortBy, SortDir),
     pub files: TableState,
     searcher: Latest<Matches>,
 
@@ -355,6 +360,8 @@ impl State {
     pub fn new() -> State {
         let mut folders = TableState::new().key("folders");
         folders.set_sort(SortBy::Allocated.column(), SortDir::Descending);
+        let mut files = TableState::new().key("files");
+        files.set_sort(SortBy::Allocated.column(), SortDir::Descending);
         State {
             waker: None,
             elevated: elevation::is_elevated(),
@@ -386,8 +393,10 @@ impl State {
             search: TextEdit::new(""),
             search_error: None,
             matches: None,
+            files_listed: Vec::new(),
             match_keys: Vec::new(),
-            files: TableState::new().key("files"),
+            file_sort: (SortBy::Allocated, SortDir::Descending),
+            files,
             searcher: Latest::default().debounce(Duration::from_millis(40)),
             types: TableState::new().key("types"),
             duplicates: Grouped::new("duplicates"),
@@ -669,7 +678,7 @@ impl State {
         while let Some((id, depth)) = pending.pop() {
             self.rows.push(Row::item(self.scan, id, depth));
             if self.expanded.contains(&id) {
-                pending.extend(sorted_children(report, id, self.sort).into_iter().rev().map(|c| (c, depth + 1)));
+                pending.extend(sorted(report, report.children_by_size(id), self.sort).into_iter().rev().map(|c| (c, depth + 1)));
             }
         }
     }
@@ -683,9 +692,30 @@ impl State {
         }
     }
 
+    /// Sets the width of the window and the part of it that the lists take.
+    pub fn set_widths(&mut self, width: f32, split: f32) {
+        (self.width, self.split) = (width, split);
+        // The other columns need this much, and a date cut in half says nothing.
+        let has_room = |others: f32| width * split >= others + 88.0;
+        self.folders.set_column_hidden("modified", !has_room(430.0));
+        self.files.set_column_hidden("modified", !has_room(382.0));
+    }
+
+    /// Takes a click on a column header of the open list.
     pub fn set_sort(&mut self, column: &str, dir: SortDir) {
-        self.sort = (SortBy::from_column(column), dir);
-        self.rebuild_rows();
+        let by = SortBy::from_column(column);
+        let before = if self.tab == Tab::Files { self.file_sort.0 } else { self.sort.0 };
+        // The first click on a number asks for the largest or the newest.
+        let starts_high = by != before && matches!(by, SortBy::Allocated | SortBy::Files | SortBy::Modified);
+        let dir = if starts_high { SortDir::Descending } else { dir };
+        self.table_mut().set_sort(by.column(), dir);
+        if self.tab == Tab::Files {
+            self.file_sort = (by, dir);
+            self.list_files();
+        } else {
+            self.sort = (by, dir);
+            self.rebuild_rows();
+        }
     }
 
     fn selects_inside(&self, folder: NodeId) -> bool {
@@ -744,18 +774,12 @@ impl State {
         self.focus_list = true;
     }
 
-    /// The files the Files tab lists.
-    fn files_listed(&self) -> &[NodeId] {
-        match (&self.matches, &self.report) {
-            (Some(matches), _) => &matches.ids,
-            (None, Some(report)) => &report.largest,
-            (None, None) => &[],
-        }
-    }
-
     fn list_files(&mut self) {
-        self.match_keys = self.files_listed().iter().map(|&id| item_key(self.scan, id)).collect();
-        let listed: HashSet<NodeId> = self.files_listed().iter().copied().collect();
+        let Some(report) = &self.report else { return };
+        let largest_first = self.matches.as_ref().map_or(&report.largest, |matches| &matches.ids);
+        self.files_listed = sorted(report, largest_first, self.file_sort);
+        self.match_keys = self.files_listed.iter().map(|&id| item_key(self.scan, id)).collect();
+        let listed: HashSet<NodeId> = self.files_listed.iter().copied().collect();
         self.selections[Tab::Files as usize].renumber(|id| listed.contains(&id).then_some(id));
         if self.files.cursor().is_some_and(|key| !self.match_keys.iter().any(|k| k == key)) {
             self.files.reset_selection();
@@ -820,7 +844,7 @@ impl State {
         };
         match self.tab {
             Tab::Folders => nested(self.rows.get(i)?, &|_| None),
-            Tab::Files => self.files_listed().get(i).map(|&id| (item_key(self.scan, id), report.tree.name(id))),
+            Tab::Files => self.files_listed.get(i).map(|&id| (item_key(self.scan, id), report.tree.name(id))),
             Tab::Types => report.types.get(i).map(|t| (format!(".{}", t.extension), t.extension.as_str())),
             Tab::Duplicates => nested(self.duplicates.rows.get(i)?, &|g| Some(report.tree.name(*self.duplicates.groups.as_ref()?.get(g)?.ids.first()?))),
             Tab::CleanUp => nested(self.cleanup.rows.get(i)?, &|g| Some(self.cleanup.groups.as_ref()?.get(g)?.title.as_str())),
@@ -836,7 +860,7 @@ impl State {
         let items = |rows: &[Row]| rows.iter().filter_map(Row::item_id).collect();
         match self.tab {
             Tab::Folders => items(&self.rows),
-            Tab::Files => self.files_listed().to_vec(),
+            Tab::Files => self.files_listed.to_vec(),
             Tab::Types => Vec::new(),
             Tab::Duplicates => items(&self.duplicates.rows),
             Tab::CleanUp => items(&self.cleanup.rows),
@@ -894,7 +918,7 @@ impl State {
                 let folder = self.selection().current().and_then(|id| report.tree.parent(id)).unwrap_or(ROOT);
                 report.children_by_size(folder).to_vec()
             }
-            Tab::Files => self.files_listed().to_vec(),
+            Tab::Files => self.files_listed.to_vec(),
             // These hold every copy of a file, or things to look at first.
             Tab::Types | Tab::Duplicates | Tab::CleanUp | Tab::Changes => return,
         };
@@ -1361,18 +1385,25 @@ fn suggested(suggestion: &Suggestion) -> Vec<NodeId> {
     [suggestion.ids.as_slice(), &suggestion.keep].concat()
 }
 
-fn sorted_children(report: &Report, id: NodeId, (by, dir): (SortBy, SortDir)) -> Vec<NodeId> {
+/// Puts items that come largest first in another order.
+fn sorted(report: &Report, largest_first: &[NodeId], (by, dir): (SortBy, SortDir)) -> Vec<NodeId> {
     let tree = &report.tree;
-    let mut children = report.children_by_size(id).to_vec();
-    match (by, dir) {
-        (SortBy::Allocated, SortDir::Descending) => {}
-        (SortBy::Allocated, SortDir::Ascending) => children.reverse(),
-        (SortBy::Name, _) => children.sort_by(|&a, &b| dir.apply(rune_kit::natural_cmp(tree.name(a), tree.name(b)))),
-        (SortBy::Files, _) => children.sort_by_key(|&c| tree.files(c)),
-        (SortBy::Modified, _) => children.sort_by_key(|&c| tree.info(c).modified),
+    let mut ids = largest_first.to_vec();
+    match by {
+        SortBy::Name => ids.sort_by(|&a, &b| dir.apply(rune_kit::natural_cmp(tree.name(a), tree.name(b)))),
+        SortBy::Folder => {
+            ids.sort_by_cached_key(|&id| tree.parent(id).map(|folder| tree.path(folder)));
+            if dir == SortDir::Descending {
+                ids.reverse();
+            }
+        }
+        SortBy::Allocated if dir == SortDir::Descending => {}
+        SortBy::Allocated => ids.reverse(),
+        SortBy::Files => ids.sort_by_key(|&id| tree.files(id)),
+        SortBy::Modified => ids.sort_by_key(|&id| tree.info(id).modified),
     }
     if dir == SortDir::Descending && matches!(by, SortBy::Files | SortBy::Modified) {
-        children.reverse();
+        ids.reverse();
     }
-    children
+    ids
 }

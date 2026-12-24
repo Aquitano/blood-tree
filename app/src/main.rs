@@ -132,6 +132,9 @@ fn app() -> App<State> {
             }
             if std::mem::take(&mut s.focus_list) {
                 tx.focus_when_shown(s.tab.table(), false);
+                if let Some(key) = s.cursor_key() {
+                    tx.scroll_into_view_in(s.tab.table(), key);
+                }
             }
             changed
         }),

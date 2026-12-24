@@ -46,7 +46,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         // The map is painted for one theme, so a theme change has to reach the worker.
         .on_layout(move |s: &mut State, [_, _, w, _]| {
-            s.width = w;
+            s.set_widths(w, s.split);
             s.set_dark(dark);
         })
         .on_drop_files(|s: &mut State, paths, _| {
@@ -85,7 +85,7 @@ fn results(s: &State, k: &Kit) -> El {
             if drag.phase == Phase::Down {
                 drag.data = s.split;
             }
-            s.split = (drag.data + drag.dx / s.width.max(1.0)).clamp(0.25, 0.75);
+            s.set_widths(s.width, (drag.data + drag.dx / s.width.max(1.0)).clamp(0.25, 0.75));
         });
     col()
         .w_full()

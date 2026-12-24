@@ -184,10 +184,10 @@ pub fn files(s: &State, k: &Kit) -> El {
     )
     .name("Files")
     .style(theme::table(k))
-    .column(TableColumn::new("name", "Name").flex(1.0).min(160.0))
-    .column(TableColumn::new("folder", "Folder").flex(1.0).min(140.0))
-    .column(number("Size", "allocated", 82.0))
-    .column(number("Modified", "modified", 88.0))
+    .column(TableColumn::new("name", "Name").flex(1.0).min(160.0).sortable())
+    .column(TableColumn::new("folder", "Folder").flex(1.0).min(140.0).sortable())
+    .column(number("Size", "allocated", 82.0).sortable())
+    .column(number("Modified", "modified", 88.0).sortable())
     .cell(move |s: &State, i, column| {
         let Some(tree) = s.tree() else { return Cell::text("") };
         let id = node(&s.match_keys[i]);
@@ -202,6 +202,7 @@ pub fn files(s: &State, k: &Kit) -> El {
         let key = &s.match_keys[i];
         look.item(s, node(key), key, el)
     })
+    .on_sort(|s: &mut State, column, dir, _| s.set_sort(column, dir))
     .on_select(|s: &mut State, key, tx| s.press_row(key, tx.mods()))
     .on_open(open_row)
     .scroll_bar_styled(theme::scroll_bar(k))
