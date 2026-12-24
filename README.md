@@ -77,9 +77,13 @@ $env:BLOOD_TREE_SCENE_ROOT = "C:\Program Files"
 cargo run --release -p blood-tree -- --snap out.png --scene folders --settle
 ```
 
-The scenes are `folders`, `files`, `types`, `duplicates`, `cleanup` and `changes`. The last one compares with the saved scan in `BLOOD_TREE_SCENE_SAVED`. `--script` replays input, and Rune's README lists every flag.
+The scenes are `speed`, `folders`, `files`, `types`, `duplicates`, `cleanup` and `changes`. The last one compares with the saved scan in `BLOOD_TREE_SCENE_SAVED`. `--script` replays input, and Rune's README lists every flag.
 
 To time each frame of a real window, build with `--features profile` and set `RUNE_FRAME_LOG=frames.jsonl`.
+
+## Before a release
+
+Run `tools/measure-scan.ps1` in PowerShell 7, once in a normal terminal and once as administrator. It times a scan of `C:` and fails when other programs had to wait more than 250 ms for a small write. Tests cannot find that: they scan small folders, and an external drive that nothing writes to hides it.
 
 ## Limits
 
