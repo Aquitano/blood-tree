@@ -95,7 +95,7 @@ priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kerne
     let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
     let quiet = job.quiet
     let handle = if quiet { open_file(job.parent, job.path, FILE_LIST_DIRECTORY | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE) } else { 0 }
-    if handle != 0 { keep_access_time(handle) } else {
+    if handle != 0 { quiet = keep_access_time(handle) } else {
         quiet = false
         handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE)
     }
@@ -122,11 +122,11 @@ priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kerne
 }
 
 /// Tells NTFS not to note when this folder was read. Otherwise a scan writes to the disk for every
-/// folder, which slows it down and makes other programs wait.
-priv fn keep_access_time(handle: u64) needs { Kernel } {
+/// folder, which slows it down and makes other programs wait. `false` when the file system refuses.
+priv fn keep_access_time(handle: u64) -> bool needs { Kernel } {
     // FILE_BASIC_INFO { created, accessed, written, changed, attributes }, where 0 leaves a field alone.
     let info: [u64; 5] = [0, std.u64.MAX, 0, 0, 0]
-    let _ = Kernel.set_file_info(handle, 0, info, 40)
+    Kernel.set_file_info(handle, 0, info, 40) != 0
 }
 
 /// Opens the NUL-terminated `path` inside `parent` and returns 0 when Windows refuses.
