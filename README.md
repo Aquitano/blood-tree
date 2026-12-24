@@ -107,6 +107,8 @@ Run `cargo test --release -p blood-tree-engine -- --ignored` as administrator. I
 
 Run `tools/measure-scan.ps1` in PowerShell 7, once in a normal terminal and once as administrator. It times a scan of `C:` and fails when other programs had to wait more than 250 ms for a small write. Tests cannot find that: they scan small folders, and an external drive that nothing writes to hides it.
 
+Then `tools/package.ps1` builds `target\blood-tree-windows-x64.zip`, with everything the programs need.
+
 ## Limits
 
 - Folders your account cannot open are marked "no access", and their contents are missing from the totals.
