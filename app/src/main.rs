@@ -302,6 +302,22 @@ mod tests {
         assert!(!state.can_remove(find(&state, "a.bin")));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_text_cannot_be_deleted() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff")), b"abc").unwrap();
+        fs::write(dir.path().join("b"), b"abc").unwrap();
+        let mut state = State::new();
+        state.start_scan(dir.path().to_owned());
+        settle(&mut state, |s| s.job.is_some());
+        settle(&mut state, State::is_working);
+        assert!(state.can_remove(find(&state, "b")));
+        assert!(!state.can_remove(find(&state, "a\u{fffd}")));
+    }
+
     #[test]
     fn deleting_takes_the_selection_and_updates_what_is_shown() {
         let dir = tempfile::tempdir().unwrap();

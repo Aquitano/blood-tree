@@ -1294,6 +1294,9 @@ impl State {
             Some("This scan was read from a file, so nothing can be deleted from here.")
         } else if !self.leaving.is_empty() {
             Some("Other items are still being deleted.")
+        } else if tree.path(id).to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
+            // The scan keeps names as text, so nothing on the disk has this path.
+            Some("The name is not valid text, so this cannot be deleted here.")
         } else if suggestions.iter().flat_map(|s| &s.keep).any(holds) {
             Some("This holds the disk of Docker or a Linux system, which must not be deleted by hand.")
         } else {
