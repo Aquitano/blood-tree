@@ -1,6 +1,6 @@
 //! The disks a scan can start from.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
@@ -25,6 +25,17 @@ pub enum VolumeKind {
 /// Every mounted volume except pseudo file systems and drives without a medium.
 pub fn volumes() -> Vec<Volume> {
     platform::volumes()
+}
+
+/// Whether the disk behind `path` has to move a head between two places. Only Windows is asked.
+pub(crate) fn has_seek_penalty(path: &Path) -> bool {
+    #[cfg(windows)]
+    return platform::has_seek_penalty(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Measures all volumes at once, so dead network drives together delay the list by at most `PATIENCE`.
@@ -61,11 +72,18 @@ fn measure_all<C: Clone + Send + 'static>(
 
 #[cfg(windows)]
 mod platform {
-    use std::path::PathBuf;
-    use std::ptr::null_mut;
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::ptr::{from_mut, from_ref, null_mut};
 
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
     use windows_sys::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE};
@@ -84,6 +102,30 @@ mod platform {
             free: 0,
             kind: VolumeKind::Network,
         })
+    }
+
+    pub fn has_seek_penalty(path: &Path) -> bool {
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return false };
+        // Asking for no access works without administrator rights.
+        let Ok(drive) = File::options().access_mode(0).open(format!(r"\\.\{}:", letter as char)) else { return false };
+        let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, ..Default::default() };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut written = 0;
+        // SAFETY: both structs outlive the call and are passed with their own sizes.
+        let answered = unsafe {
+            DeviceIoControl(
+                drive.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                from_ref(&query).cast(),
+                size_of_val(&query) as u32,
+                from_mut(&mut answer).cast(),
+                size_of_val(&answer) as u32,
+                &mut written,
+                null_mut(),
+            )
+        };
+        answered != 0 && answer.IncursSeekPenalty
     }
 
     fn root(letter: u8) -> PathBuf {

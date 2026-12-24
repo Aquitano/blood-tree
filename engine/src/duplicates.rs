@@ -5,11 +5,13 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use rayon::prelude::*;
 
 use crate::report::{Report, id_runs};
-use crate::scan::{Flags, NodeId, Tree};
+use crate::scan::{Flags, NodeId, ROOT, Tree};
+use crate::volumes::has_seek_penalty;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MatchBy {
@@ -114,6 +116,8 @@ struct Reading<'a, F> {
     read: AtomicU64,
     total: AtomicU64,
     cancelled: AtomicBool,
+    /// Held while reading a whole file from a disk that would otherwise seek between several.
+    turn: Option<Mutex<()>>,
     on_progress: &'a F,
 }
 
@@ -145,6 +149,7 @@ fn same_content<F: Fn(DuplicateProgress) -> bool + Sync>(
         read: AtomicU64::new(0),
         total: AtomicU64::new(same_size.iter().map(|g| bytes(g, |size| size.min(2 * SAMPLE_BYTES))).sum()),
         cancelled: AtomicBool::new(false),
+        turn: has_seek_penalty(Path::new(tree.name(ROOT))).then(Mutex::default),
         on_progress,
     };
 
@@ -233,6 +238,7 @@ fn hash_all<F: Fn(DuplicateProgress) -> bool + Sync>(
     size: u64,
     reading: &Reading<F>,
 ) -> io::Result<Option<blake3::Hash>> {
+    let _turn = reading.turn.as_ref().map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner));
     let mut file = open_local(path, size)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0; READ_BYTES.min(size as usize)];
