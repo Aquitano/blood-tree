@@ -159,11 +159,14 @@ impl Settings {
         settings
     }
 
+    /// Replaces the file as a whole, so that a window that opens meanwhile never reads half of it.
     pub fn save(&self, file: &Path) -> io::Result<()> {
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder)?;
         }
-        fs::write(file, serde_json::to_vec_pretty(self)?)
+        let new = file.with_extension(format!("{}.new", std::process::id()));
+        fs::write(&new, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(new, file)
     }
 }
 
