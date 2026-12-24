@@ -9,7 +9,7 @@ Shows which files and folders use the space on a disk. There is a window (`blood
 - `app/` is the window, drawn with [Rune](https://github.com/anomalyco/rune).
 - `cli/` is `bt`. [cli/README.md](cli/README.md) lists the commands, the search terms and the JSON output.
 
-Scanning only reads. The window can move an item to the recycle bin after asking, and `bt` never changes the files it looks at.
+Scanning only reads. The window can move items to the recycle bin after asking, and `bt` never changes the files it looks at.
 
 ## Run it
 
@@ -22,6 +22,32 @@ mise run run     # the first build compiles Rune and takes several minutes
 mise run bt C:\Users
 mise run test
 ```
+
+## Use the window
+
+The lists work like Explorer. The map and the status line show what is selected in the open list, and every action takes the whole selection.
+
+| Input | In a list | In the map |
+| --- | --- | --- |
+| Click | selects | selects, and shows the item in the list |
+| Ctrl+click | adds or removes one | adds or removes one |
+| Shift+click, Shift+arrows | selects a range | Shift+click works like Ctrl+click |
+| Double-click | opens the file or folder | shows only that folder, and never opens anything |
+| Right-click | menu for the selection | menu for the selection |
+
+| Key | What it does |
+| --- | --- |
+| Enter | opens what is selected |
+| Delete | asks, then moves what is selected to the recycle bin |
+| Ctrl+C, Ctrl+E, Alt+Enter | copies the paths, shows the items in Explorer, shows the properties |
+| Ctrl+A | selects the contents of the current folder, or all listed files |
+| Left, Right | closes and opens a folder in the list |
+| Letters | jump to a name |
+| Backspace or `-` | goes one folder up in the map |
+| `+` | shows only the selected folder in the map |
+| Alt+Left, Alt+Right, mouse back and forward | go through the folders the map has shown |
+| Ctrl+F, Esc | goes to the search, clears it |
+| Ctrl+1 to Ctrl+5, F5 | open a tab, scan again |
 
 ## How the scan works
 
