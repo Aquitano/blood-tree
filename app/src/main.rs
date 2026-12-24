@@ -323,6 +323,13 @@ mod tests {
         press(&mut rt, Key::Down, Mods::NONE);
         assert_ne!(rt.state.selection().only(), None, "the list has the keyboard again");
 
+        let ctrl = Mods { cmd: true, ctrl: true, ..Mods::NONE };
+        press(&mut rt, Key::Command('2'), ctrl);
+        press(&mut rt, Key::Down, Mods::NONE);
+        press(&mut rt, Key::Down, Mods::NONE);
+        assert_eq!(rt.state.selection().only(), Some(find(&rt.state, "z.log")));
+        press(&mut rt, Key::Command('1'), ctrl);
+
         // The recycle bin itself is the engine's business.
         fs::remove_dir_all(dir.path().join("old")).unwrap();
         let report = rt.state.report.clone().unwrap();
@@ -338,5 +345,9 @@ mod tests {
         assert!(s.selection().is_empty() && s.map.drawn.tile(find(s, "z.log")).is_some());
         assert_eq!(s.selection().current(), Some(find(s, "keep")), "the keyboard goes on from the next row");
         assert!(s.error.as_deref().is_some_and(|error| error.starts_with("w.log could not be moved")));
+
+        rt.state.open_tab(state::Tab::Files);
+        let at = rt.state.cursor_key().and_then(state::item_of_key);
+        assert_eq!(at, Some(find(&rt.state, "z.log")), "the other lists stay on their row");
     }
 }

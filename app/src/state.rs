@@ -1388,6 +1388,17 @@ impl State {
         if self.duplicates.groups.is_none() && self.duplicates.worker.is_busy() {
             self.find_duplicates();
         }
+        for (table, tab) in [
+            (&mut self.folders, Tab::Folders),
+            (&mut self.files, Tab::Files),
+            (&mut self.duplicates.table, Tab::Duplicates),
+            (&mut self.cleanup.table, Tab::CleanUp),
+        ] {
+            match self.selections[tab as usize].current() {
+                Some(id) => table.select(item_key(self.scan, id)),
+                None => table.reset_selection(),
+            }
+        }
         if let Some(next) = next.filter(|_| self.tab != Tab::Changes) {
             let key = item_key(self.scan, next);
             self.table_mut().select(key);
