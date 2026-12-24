@@ -2,7 +2,13 @@
 
 # blood-tree
 
-Shows which files and folders use the space on a disk. There is a window (`blood-tree`) and a command line (`bt`), and both run on Windows, Linux and macOS.
+Shows which files and folders use the space on a disk. There is a window (`blood-tree`) and a command line (`bt`).
+
+| System | State |
+| --- | --- |
+| Windows | the window and `bt` are tested |
+| Linux | the scanner and `bt` are tested, the window has not been tried |
+| macOS | the code is written, but has never been run |
 
 - `core/` is the scanner, written in [Blood](https://blood-lang.org).
 - `engine/` is a Rust library around it: search, duplicates, clean-up suggestions, WizTree CSV files, snapshots and file actions.
@@ -57,7 +63,7 @@ A folder's children sit next to each other and always after the folder, so folde
 
 | System | How folders are read |
 | --- | --- |
-| Windows, whole NTFS drive as administrator | the Master File Table, directly from the volume |
+| Windows, whole NTFS drive that may be read directly (some external drives, others as administrator) | the Master File Table |
 | Windows, everything else | one kernel call per block of names, relative to the open parent folder |
 | Linux | `getdents64` and `statx` |
 | macOS | `getattrlistbulk`, or `fstatat` where the volume does not support it |
@@ -77,6 +83,7 @@ To time each frame of a real window, build with `--features profile` and set `RU
 
 ## Limits
 
+- Reading the Master File Table has been checked on two external drives, but not yet on a system drive.
 - Folders your account cannot open are marked "no access", and their contents are missing from the totals.
 - On macOS, Blood supports Apple silicon only.
 - Blood and Rune are both pre-release, so `mise.toml` and `app/Cargo.toml` pin exact versions.
