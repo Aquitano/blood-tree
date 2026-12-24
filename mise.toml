@@ -1,0 +1,21 @@
+[tools]
+"github:anomalyco/blood" = "0.0.22"
+
+[tasks.test]
+description = "Test the Blood scanner and the Rust crates"
+depends = ["test:core", "test:rust"]
+
+[tasks."test:core"]
+dir = "core"
+run = "blood test"
+
+[tasks."test:rust"]
+run = "cargo test --release"
+
+[tasks.run]
+description = "Open the desktop app"
+run = "cargo run --release -p blood-tree --"
+
+[tasks.bt]
+description = "Run the command line tool"
+run = "cargo run --release -p blood-tree-cli --"

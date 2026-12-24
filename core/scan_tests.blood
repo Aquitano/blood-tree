@@ -1,0 +1,58 @@
+namespace bloodtree
+
+priv fn file(name_off: u32, bytes: u64, id: u64) -> Entry {
+    Entry { size: bytes, allocated: bytes, id: FileId { lo: id, hi: 0 }, modified: 0, name_off, name_len: 1, flags: 0 }
+}
+
+priv fn folder(name_off: u32) -> Entry {
+    Entry { size: 0, allocated: 0, id: NO_FILE_ID, modified: 0, name_off, name_len: 1, flags: FLAG_DIR }
+}
+
+priv fn listing(node: u32, entries: Vec<Entry>, names: str) -> Listing {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(names)
+    Listing { node, entries: entries.clone(), names: bytes, dirs: [], complete: true }
+}
+
+priv fn walk_from_root() -> Walk {
+    let w = empty_walk()
+    w.nodes.push(root_node())
+    w
+}
+
+test "a hard-linked file is counted once in every folder total" {
+    for dense in [true, false] {
+        let w = walk_from_root()
+        w.seen.dense = dense
+        merge(mut w, mut listing(0, [file(0, 100, 1), folder(1)], "ad"))
+        merge(mut w, mut listing(2, [file(0, 100, 1), file(1, 40, 2)], "bc"))
+        roll_up(mut w.nodes)
+
+        assert w.nodes[3].flags & FLAG_HARD_LINK != 0
+        assert w.nodes[2].size == 40
+        assert w.nodes[0].size == 140
+        assert w.nodes[0].files == 3
+        assert w.progress.allocated == 140
+    }
+}
+
+test "a file system without file ids never reports hard links" {
+    let w = walk_from_root()
+    merge(mut w, mut listing(0, [file(0, 10, 0), file(1, 20, 0)], "ab"))
+    roll_up(mut w.nodes)
+    assert w.nodes[0].size == 30
+}
+
+test "an incomplete listing marks its folder" {
+    let w = walk_from_root()
+    let denied = listing(0, [], "")
+    denied.complete = false
+    merge(mut w, mut denied)
+    assert w.nodes[0].flags & FLAG_UNREADABLE != 0
+}
+
+test "names keep emoji and replace unpaired surrogates" {
+    let out = std.bytes.Bytes.new()
+    push_utf16(mut out, [0x61, 0, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE, 0x00, 0xD8, 0x62, 0])
+    assert out.to_str()? == "aé😀\u{FFFD}b"
+}

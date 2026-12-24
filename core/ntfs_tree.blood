@@ -1,0 +1,233 @@
+/// Turns decoded file records into the same flat tree a folder walk builds.
+///
+/// Folders are laid out first, breadth first, which fixes where every child goes. Files then drop
+/// into place in the order they lie in the table, so memory is read front to back and freed on the way.
+namespace bloodtree
+
+
+/// Holds what NTFS itself keeps on the volume, so that totals match the space Windows reports as used.
+priv const METADATA_FOLDER: str = "[NTFS metadata]"
+/// Holds files whose folder no longer exists. They still take up space.
+priv const ORPHANS_FOLDER: str = "[Orphaned files]"
+/// The records below this one are reserved for NTFS.
+priv const FIRST_USER_RECORD: u32 = 24
+
+priv const ROOT_FOLDER: u32 = 0
+priv const METADATA: u32 = 1
+priv const ORPHANS: u32 = 2
+
+/// A folder while its children are being placed. `next` links the subfolders of one parent.
+@derive(Copy)
+priv struct Folder {
+    record: u32
+    sequence: u16
+    placed: bool
+    /// Its place in the tree, once `placed`.
+    node: u32
+    children: u32
+    /// Where the next child goes, once `placed`.
+    slot: u32
+    first_sub: u32
+    next: u32
+    /// Its name, as a chunk and an index into that chunk's `links`.
+    chunk: u32
+    link: u32
+}
+
+priv struct Built { nodes: Vec<Node>, names: std.bytes.Bytes }
+
+/// `None` when the table has no root folder or more names than a tree can hold.
+priv fn build_tree(move chunks: Vec<Chunk>, move names: std.bytes.Bytes, mut exclude: Vec<Exclude>) -> Option<Built> {
+    chunks.sort_unstable_by { a, b => a.first.cmp(b.first) }
+    apply_extensions(mut chunks)
+    let folders: Vec<Folder> = [new_folder(ROOT_RECORD, 0), new_folder(NO_PARENT, 0), new_folder(NO_PARENT, 0)]
+    let folder_of = find_folders(chunks, mut folders)
+    if folder_of[ROOT_RECORD.to_u64()] != ROOT_FOLDER { return .None }
+    count_children(mut chunks, folder_of, mut folders)
+    adopt(mut folders, METADATA)
+    adopt(mut folders, ORPHANS)
+
+    let total: u64 = 1
+    for f in folders { total += f.children.to_u64() }
+    if total >= NO_PARENT.to_u64() || names.len() + 64 > MAX_NAME_BYTES { return .None }
+    let out = Built { nodes: Vec.filled(total, root_node()), names: move names }
+    let used = place_folders(mut chunks, mut folders, mut exclude, mut out)
+    for chunk in move chunks { place_files(move chunk, mut folders, mut out) }
+    out.nodes.truncate(used)
+    .Some(move out)
+}
+
+priv fn new_folder(record: u32, sequence: u16) -> Folder {
+    Folder { record, sequence, placed: false, node: 0, children: 0, slot: 0, first_sub: NO_PARENT, next: NO_PARENT, chunk: NO_PARENT, link: 0 }
+}
+
+priv fn record_of(chunks: Vec<Chunk>, number: u32) -> Option<(u64, u64)> {
+    let chunk = number.to_u64() / RECORDS_PER_CHUNK
+    let index = number.to_u64() % RECORDS_PER_CHUNK
+    if chunk < chunks.len() && index < chunks[chunk].records.len() { .Some((chunk, index)) } else { .None }
+}
+
+/// Adds what overflowed into other records to the file it belongs to. An extension whose file was
+/// deleted and replaced no longer matches and is dropped.
+priv fn apply_extensions(mut chunks: Vec<Chunk>) {
+    for i in 0..chunks.len() {
+        let extensions = std.mem.replace(mut chunks[i].extensions, [])
+        for x in extensions {
+            let .Some((c, r)) = record_of(chunks, x.base) else { continue }
+            let file = chunks[c].records[r]
+            if file.flags & RECORD_LIVE == 0 || file.sequence != x.base_sequence { continue }
+            file.size = std.num.max(file.size, x.record.size)
+            file.allocated += x.record.allocated
+            file.flags = file.flags | (x.record.flags & FLAG_LINK)
+            chunks[c].records[r] = file
+            for l in x.links { chunks[c].links.push(l) }
+        }
+    }
+}
+
+/// Maps every record number to its folder, or to `NO_PARENT` for files and free records.
+priv fn find_folders(chunks: Vec<Chunk>, mut folders: Vec<Folder>) -> Vec<u32> {
+    let count: u64 = 0
+    for c in chunks { count += c.records.len() }
+    let folder_of: Vec<u32> = Vec.with_capacity(count)
+    for c in chunks {
+        for r in c.records {
+            if r.flags & (RECORD_LIVE | FLAG_DIR) != RECORD_LIVE | FLAG_DIR {
+                folder_of.push(NO_PARENT)
+            } else if folder_of.len() == ROOT_RECORD.to_u64() {
+                folders[ROOT_FOLDER.to_u64()].sequence = r.sequence
+                folder_of.push(ROOT_FOLDER)
+            } else {
+                let number = folder_of.len().to_u32()
+                folder_of.push(folders.len().to_u32())
+                folders.push(new_folder(number, r.sequence))
+            }
+        }
+    }
+    folder_of
+}
+
+/// Replaces each name's parent record by its folder and counts the children of every folder.
+priv fn count_children(mut chunks: Vec<Chunk>, folder_of: Vec<u32>, mut folders: Vec<Folder>) {
+    for c in 0..chunks.len() {
+        for l in 0..chunks[c].links.len() {
+            let link = chunks[c].links[l]
+            let parent = parent_folder(link, folder_of, folders)
+            chunks[c].links[l].parent = parent
+            if parent == NO_PARENT { continue }
+            folders[parent.to_u64()].children += 1
+            let own = folder_of[link.record.to_u64()]
+            if own != NO_PARENT && folders[own.to_u64()].chunk == NO_PARENT {
+                folders[own.to_u64()].chunk = c.to_u32()
+                folders[own.to_u64()].link = l.to_u32()
+                folders[own.to_u64()].next = folders[parent.to_u64()].first_sub
+                folders[parent.to_u64()].first_sub = own
+            }
+        }
+    }
+}
+
+priv fn parent_folder(link: FileName, folder_of: Vec<u32>, folders: Vec<Folder>) -> u32 {
+    if link.record == ROOT_RECORD { return NO_PARENT }
+    if link.record < FIRST_USER_RECORD && link.parent == ROOT_RECORD { return METADATA }
+    let at = link.parent.to_u64()
+    let folder = if at < folder_of.len() { folder_of[at] } else { NO_PARENT }
+    if folder == NO_PARENT { return ORPHANS }
+    let same = link.parent_sequence == 0 || link.parent_sequence == folders[folder.to_u64()].sequence
+    if same { folder } else { ORPHANS }
+}
+
+/// Hangs one of the made-up folders under the root unless it would be empty.
+priv fn adopt(mut folders: Vec<Folder>, folder: u32) {
+    if folders[folder.to_u64()].children == 0 { return }
+    folders[folder.to_u64()].next = folders[ROOT_FOLDER.to_u64()].first_sub
+    folders[ROOT_FOLDER.to_u64()].first_sub = folder
+    folders[ROOT_FOLDER.to_u64()].children += 1
+}
+
+/// Gives every folder reachable from the root its node and returns how many nodes are spoken for.
+/// Folders that contain each other are never reached, so a corrupt volume cannot loop.
+priv fn place_folders(mut chunks: Vec<Chunk>, mut folders: Vec<Folder>, mut exclude: Vec<Exclude>, mut out: Built) -> u64 {
+    let used: u32 = 1
+    let queue: Vec<(u32, u32)> = [(ROOT_FOLDER, 0)]
+    if record_of(chunks, ROOT_RECORD) is .Some((c, r)) {
+        let root = chunks[c].records[r]
+        out.nodes[0].allocated = root.allocated
+        out.nodes[0].modified = root.modified
+    }
+    let done: u64 = 0
+    while done < queue.len() {
+        let (f, node) = queue[done]
+        done += 1
+        let children = folders[f.to_u64()].children
+        out.nodes[node.to_u64()].first_child = used
+        out.nodes[node.to_u64()].child_count = children
+        let slot = used
+        used += children
+        let sub = folders[f.to_u64()].first_sub
+        while sub != NO_PARENT {
+            let n = folder_node(mut chunks, folders[sub.to_u64()], sub, mut out.names)
+            n.parent = node
+            out.nodes[slot.to_u64()] = n
+            let enter = n.flags & FLAG_LINK == 0
+            if exclude.len() > 0 {
+                let from = n.name_off.to_u64()
+                if is_excluded(mut exclude, node, slot, out.names.view_range(from, from + n.name_len.to_u64())) { enter = false }
+            }
+            if enter { queue.push((sub, slot)) }
+            slot += 1
+            sub = folders[sub.to_u64()].next
+        }
+        folders[f.to_u64()].slot = slot
+        folders[f.to_u64()].node = node
+        folders[f.to_u64()].placed = true
+    }
+    used.to_u64()
+}
+
+priv fn folder_node(mut chunks: Vec<Chunk>, folder: Folder, index: u32, mut names: std.bytes.Bytes) -> Node {
+    let n = root_node()
+    if index == METADATA || index == ORPHANS {
+        let name = if index == METADATA { METADATA_FOLDER } else { ORPHANS_FOLDER }
+        n.name_off = names.len().to_u32()
+        n.name_len = name.len().to_u16()
+        names.push_str(name)
+    } else if record_of(chunks, folder.record) is .Some((c, r)) {
+        let record = chunks[c].records[r]
+        n.allocated = record.allocated
+        n.modified = record.modified
+        n.flags = record.flags & NODE_FLAGS
+        let link = chunks[folder.chunk.to_u64()].links[folder.link.to_u64()]
+        n.name_off = link.name_off
+        n.name_len = link.name_len
+        chunks[folder.chunk.to_u64()].links[folder.link.to_u64()].parent = NO_PARENT
+    }
+    n
+}
+
+priv fn place_files(move chunk: Chunk, mut folders: Vec<Folder>, mut out: Built) {
+    for link in chunk.links {
+        if link.parent == NO_PARENT || !folders[link.parent.to_u64()].placed { continue }
+        let slot = folders[link.parent.to_u64()].slot
+        folders[link.parent.to_u64()].slot += 1
+        let at = link.record.to_u64() - chunk.first
+        let record = chunk.records[at]
+        chunk.records[at].flags = record.flags | RECORD_PLACED
+        let flags = record.flags & NODE_FLAGS
+        // A second name for a folder is corrupt, and entering it twice could loop.
+        if flags & FLAG_DIR != 0 { flags = flags | FLAG_LINK } else if record.flags & RECORD_PLACED != 0 { flags = flags | FLAG_HARD_LINK }
+        out.nodes[slot.to_u64()] = Node {
+            size: record.size,
+            allocated: if flags & FLAG_DIR != 0 { 0 } else { record.allocated },
+            parent: folders[link.parent.to_u64()].node,
+            first_child: 0,
+            child_count: 0,
+            name_off: link.name_off,
+            files: if flags & FLAG_DIR != 0 { 0 } else { 1 },
+            dirs: 0,
+            modified: record.modified,
+            name_len: link.name_len,
+            flags,
+        }
+    }
+}

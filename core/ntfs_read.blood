@@ -1,0 +1,295 @@
+/// Reads the Master File Table of a volume, a volume image or a saved table, in large pieces and
+/// with several threads. Nothing is ever opened for writing.
+namespace bloodtree
+
+priv const RECORDS_PER_CHUNK: u64 = 4096
+priv const PAGE: u64 = 4096
+/// Enough for the list of a table in tens of thousands of pieces.
+priv const MAX_LIST_BYTES: u64 = 1_048_576
+priv const MAX_RECORDS: u64 = 0xFFFF_0000
+
+/// Consecutive bytes of the Master File Table on the volume.
+@derive(Copy)
+priv struct Extent { at: u64, bytes: u64 }
+
+priv struct Mft {
+    path: Vec<u16>
+    cluster: u64
+    record: u64
+    records: u64
+    extents: Vec<Extent>
+    chunks: Vec<Chunk>
+    /// The names of every chunk, which `FileName.name_off` counts from.
+    names: std.bytes.Bytes
+    failed: bool
+}
+
+/// Page-aligned memory, as unbuffered reads need it.
+priv struct Pages { bytes: Vec<u8>, from: u64 }
+
+priv fn new_pages(size: u64) -> Pages needs { Kernel } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(size + PAGE)
+    let from = (PAGE - Kernel.address_bytes(bytes, bytes, 0).raw() % PAGE) % PAGE
+    Pages { bytes: move bytes, from }
+}
+
+priv fn open_source(path: [u16]) -> u64 needs { Kernel } {
+    let handle = Kernel.create_file(path, GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, 0)
+    if handle == std.u64.MAX { 0 } else { handle }
+}
+
+/// Reads `size` bytes from `offset` into `pages` at `into`. The end of a file may fall inside the last page.
+priv fn read_pages(handle: u64, offset: u64, mut pages: Pages, into: u64, size: u64) -> bool needs { Kernel } {
+    let whole = (size + PAGE - 1) / PAGE * PAGE
+    let done: u32 = 0
+    let position = Overlapped { status: 0, information: 0, offset, event: 0 }
+    let from = pages.from + into
+    Kernel.read_file(handle, mut pages.bytes.slice_mut(from, from + whole), whole.to_u32(), mut done, mut position) != 0 && done >= size
+}
+
+/// `None` when `path` cannot be read or holds nothing this reader understands.
+priv fn open_mft(path: str) -> Option<Mft> needs { Kernel } {
+    let units = std.sys.utf8_to_utf16_nul(path)
+    let handle = open_source(units)
+    if handle == 0 { return .None }
+    let mft = locate_mft(handle)
+    let _ = Kernel.close(handle)
+    let .Some(found) = move mft else { return .None }
+    found.path = move units
+    .Some(move found)
+}
+
+priv fn locate_mft(handle: u64) -> Option<Mft> needs { Kernel } {
+    let pages = new_pages(PAGE)
+    if !read_pages(handle, 0, mut pages, 0, SECTOR) { return .None }
+    let start = pages.bytes.view_range(pages.from, pages.from + PAGE)
+    let mft = Mft { path: [], cluster: 0, record: 0, records: 0, extents: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    if start[0..4].eq(b"FILE") {
+        let size: u64 = 0
+        mft.record = std.bytes.load_u32_le(start, 28).to_u64()
+        if !power_of_two_within(mft.record, 1024, 4096) || Kernel.file_size(handle, mut size) == 0 { return .None }
+        mft.extents.push(Extent { at: 0, bytes: size })
+        mft.records = size / mft.record
+        let first = start[0..mft.record].to_vec()
+        if !repair_record(mut first) { return .None }
+        mft.cluster = cluster_of_saved_table(first)
+        if mft.cluster == 0 { return .None }
+        return checked_mft(move mft)
+    }
+    let .Some(g) = read_geometry(start) else { return .None }
+    mft.cluster = g.cluster
+    mft.record = g.record
+    let .Some(first) = load_record(handle, g.mft_at, g.record) else { return .None }
+    let .Some(bytes) = map_table(handle, first, mut mft) else { return .None }
+    mft.records = bytes / g.record
+    checked_mft(move mft)
+}
+
+/// Refuses a table without a root folder and one too long for 32-bit ids.
+priv fn checked_mft(move mft: Mft) -> Option<Mft> {
+    if mft.records <= ROOT_RECORD || mft.records > MAX_RECORDS { .None } else { .Some(move mft) }
+}
+
+/// A saved table does not say how large a cluster is, but its first record counts its own both ways.
+priv fn cluster_of_saved_table(first: [u8]) -> u64 {
+    let at = first_attribute(first)
+    while next_attribute(first, mut at) is .Some(a) {
+        if a.kind != ATTRIBUTE_DATA || a.named || a.resident { continue }
+        let run_at = first_run(first, a)
+        let position: u64 = 0
+        let mapped: u64 = 0
+        while next_run(first, a, mut run_at, mut position) is .Some(run) { mapped += run.clusters }
+        let last = std.bytes.load_u64_le(first, a.from + 24)
+        let total = if last < MAX_CLUSTERS { last + 1 } else { 0 }
+        if mapped == 0 || total == 0 { return 0 }
+        // In a very fragmented table the first record maps only the start, and `last` ends there.
+        let cluster = std.bytes.load_u64_le(first, a.from + 40) / total
+        return if power_of_two_within(cluster, 512, 2_097_152) { cluster } else { 4096 }
+    }
+    0
+}
+
+priv fn load_record(handle: u64, offset: u64, size: u64) -> Option<Vec<u8>> needs { Kernel } {
+    let pages = new_pages(PAGE * 2)
+    let skip = offset % PAGE
+    if !read_pages(handle, offset - skip, mut pages, 0, skip + size) { return .None }
+    let record = pages.bytes.view_range(pages.from + skip, pages.from + skip + size).to_vec()
+    if repair_record(mut record) { .Some(move record) } else { .None }
+}
+
+/// Fills `mft.extents` from the table's own record and returns how many bytes of it are in use.
+priv fn map_table(handle: u64, first: [u8], mut mft: Mft) -> Option<u64> needs { Kernel } {
+    let used: u64 = 0
+    let list: Vec<u8> = []
+    let at = first_attribute(first)
+    while next_attribute(first, mut at) is .Some(a) {
+        if a.kind == ATTRIBUTE_LIST {
+            let .Some(bytes) = load_value(handle, first, a, mft.cluster) else { return .None }
+            list = move bytes
+        } else if a.kind == ATTRIBUTE_DATA && !a.named {
+            if a.resident { return .None }
+            used = std.num.min(std.bytes.load_u64_le(first, a.from + 48), std.bytes.load_u64_le(first, a.from + 56))
+            if !add_extents(first, a, mut mft) { return .None }
+        }
+    }
+    // A table in many pieces continues in further records, which the list names in order.
+    let entry: u64 = 0
+    let last_number: u64 = 0
+    while entry + 26 <= list.len() {
+        let length = std.bytes.load_u16_le(list, entry + 4).to_u64()
+        let number = std.bytes.load_u64_le(list, entry + 16) & 0xFFFF_FFFF_FFFF
+        let continues = std.bytes.load_u32_le(list, entry) == ATTRIBUTE_DATA && list[entry + 6] == 0
+        if length < 26 { return .None }
+        entry += length
+        if !continues || number == 0 || number == last_number { continue }
+        last_number = number
+        let .Some(offset) = record_offset(mft, number) else { return .None }
+        let .Some(record) = load_record(handle, offset, mft.record) else { return .None }
+        let from = first_attribute(record)
+        while next_attribute(record, mut from) is .Some(a) {
+            if a.kind == ATTRIBUTE_DATA && !a.named && !a.resident && !add_extents(record, a, mut mft) { return .None }
+        }
+    }
+    let mapped: u64 = 0
+    for e in mft.extents { mapped += e.bytes }
+    if used == 0 || used > mapped { .None } else { .Some(used) }
+}
+
+/// `false` when the pieces do not follow each other or would split a record.
+priv fn add_extents(record: [u8], a: Attribute, mut mft: Mft) -> bool {
+    let mapped: u64 = 0
+    for e in mft.extents { mapped += e.bytes }
+    if std.bytes.load_u64_le(record, a.from + 16) != mapped / mft.cluster { return false }
+    let at = first_run(record, a)
+    let position: u64 = 0
+    while next_run(record, a, mut at, mut position) is .Some(run) {
+        let .Some(cluster) = run.at else { return false }
+        let bytes = run.clusters * mft.cluster
+        if bytes % mft.record != 0 || mapped + bytes > MAX_FILE_BYTES { return false }
+        mapped += bytes
+        mft.extents.push(Extent { at: cluster * mft.cluster, bytes })
+    }
+    true
+}
+
+priv fn record_offset(mft: Mft, number: u64) -> Option<u64> {
+    if number > 0xFFFF_FFFF { return .None }
+    let skip = number * mft.record
+    for e in mft.extents {
+        if skip < e.bytes { return .Some(e.at + skip) }
+        skip -= e.bytes
+    }
+    .None
+}
+
+/// Reads an attribute's value wherever it is stored.
+priv fn load_value(handle: u64, record: [u8], a: Attribute, cluster: u64) -> Option<Vec<u8>> needs { Kernel } {
+    if a.resident { return .Some(resident_value(record, a).to_vec()) }
+    let size = std.bytes.load_u64_le(record, a.from + 48)
+    if size > MAX_LIST_BYTES { return .None }
+    let out: Vec<u8> = []
+    let at = first_run(record, a)
+    let position: u64 = 0
+    while next_run(record, a, mut at, mut position) is .Some(run) {
+        let .Some(first) = run.at else { return .None }
+        let bytes = std.num.min(run.clusters * cluster, size - out.len())
+        let skip = first * cluster % PAGE
+        let pages = new_pages(skip + bytes + PAGE)
+        if !read_pages(handle, first * cluster - skip, mut pages, 0, skip + bytes) { return .None }
+        out.push_bytes(pages.bytes.view_range(pages.from + skip, pages.from + skip + bytes))
+        if out.len() == size { return .Some(move out) }
+    }
+    .None
+}
+
+/// Reads and decodes further chunks until `deadline`. Returns `false` once every record was read.
+priv fn read_mft(mut mft: Mft, workers: u64, deadline: u64, mut progress: Progress) -> bool needs { std.tasks.Tasks, Kernel } {
+    let next = std.sync.Atomic.new<u64>(mft.chunks.len())
+    let source: view Mft = mft
+    let batches = std.tasks.run_workers(workers, { _ => read_chunks(source, next, deadline) })
+    for batch in move batches {
+        if batch is .Some(_) {
+            let .Some(chunks) = move batch else { continue }
+            for c in move chunks {
+                count_chunk(c, mut progress)
+                keep_chunk(mut mft, move c)
+            }
+        } else { mft.failed = true }
+    }
+    !mft.failed && mft.chunks.len() * RECORDS_PER_CHUNK < mft.records
+}
+
+/// Moves the names over, so that they exist once.
+priv fn keep_chunk(mut mft: Mft, move c: Chunk) {
+    if mft.names.is_empty() { mft.names.reserve(mft.records * AVERAGE_NAME_BYTES) }
+    move_names(mut mft, c.names, mut c.links)
+    for x in mut c.extensions {
+        let names = std.mem.replace(mut x.names, std.bytes.Bytes.new())
+        move_names(mut mft, names, mut x.links)
+    }
+    mft.chunks.push(Chunk { first: c.first, records: c.records, links: c.links, names: std.bytes.Bytes.new(), extensions: c.extensions })
+}
+
+priv fn move_names(mut mft: Mft, names: [u8], mut links: Vec<FileName>) {
+    if mft.names.len() + names.len() > MAX_NAME_BYTES {
+        mft.failed = true
+        return
+    }
+    let shift = mft.names.len().to_u32()
+    mft.names.push_bytes(names)
+    for l in mut links { l.name_off += shift }
+}
+
+priv fn count_chunk(c: Chunk, mut progress: Progress) {
+    for r in c.records {
+        if r.flags & RECORD_LIVE == 0 { continue }
+        progress.allocated += r.allocated
+        if r.flags & FLAG_DIR != 0 { progress.dirs += 1 } else { progress.files += 1 }
+    }
+    for x in c.extensions { progress.allocated += x.record.allocated }
+}
+
+/// `None` when the source cannot be read.
+priv fn read_chunks(mft: Mft, next: std.sync.Atomic<u64>, deadline: u64) -> Option<Vec<Chunk>> needs { Kernel } {
+    let out: Vec<Chunk> = []
+    let handle = open_source(mft.path)
+    if handle == 0 { return .None }
+    let pages = new_pages(RECORDS_PER_CHUNK * mft.record)
+    let fine = true
+    while fine && std.perf.now_ns() < deadline {
+        let first = next.fetch_add(1, std.sync.Ordering.Relaxed) * RECORDS_PER_CHUNK
+        if first >= mft.records { break }
+        let count = std.num.min(RECORDS_PER_CHUNK, mft.records - first)
+        fine = read_records(handle, mft, first, count, mut pages)
+        if fine { out.push(decode_chunk(mft, first, count, mut pages)) }
+    }
+    let _ = Kernel.close(handle)
+    if fine { .Some(move out) } else { .None }
+}
+
+priv fn read_records(handle: u64, mft: Mft, first: u64, count: u64, mut pages: Pages) -> bool needs { Kernel } {
+    let skip = first * mft.record
+    let into: u64 = 0
+    let wanted = count * mft.record
+    for e in mft.extents {
+        if into == wanted { return true }
+        if skip >= e.bytes {
+            skip -= e.bytes
+            continue
+        }
+        let bytes = std.num.min(e.bytes - skip, wanted - into)
+        if !read_pages(handle, e.at + skip, mut pages, into, bytes) { return false }
+        into += bytes
+        skip = 0
+    }
+    into == wanted
+}
+
+priv fn decode_chunk(mft: Mft, first: u64, count: u64, mut pages: Pages) -> Chunk {
+    let out = Chunk { first, records: Vec.with_capacity(count), links: [], names: std.bytes.Bytes.new(), extensions: [] }
+    for i in 0..count {
+        let from = pages.from + i * mft.record
+        read_record(mut pages.bytes.slice_mut(from, from + mft.record), (first + i).to_u32(), mft.cluster, mut out)
+    }
+    out
+}

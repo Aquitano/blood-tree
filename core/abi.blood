@@ -1,0 +1,81 @@
+/// The C interface the desktop app links against.
+///
+/// A handle may move between threads, but only one thread may use it at a time. A return of zero
+/// means the handle was invalid or Blood trapped.
+namespace bloodtree
+
+/// `memmove` of nothing, which returns its first argument. That is how a slice gives up its address.
+priv shareable extern service Memory {
+    fn address_of_bytes(@ptr of: [u8], @ptr same: [u8], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn address_of_nodes(@ptr of: [Node], @ptr same: [Node], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+}
+
+/// `root` is UTF-8, in `\\?\` form on Windows. `threads` 0 picks a number that suits the disk.
+/// `raw` allows reading an NTFS volume, or an image or saved table named by `root`, without listing folders.
+@export("bt_open")
+pub fn c_open(root: [u8], threads: u32, raw: u32) -> u64 {
+    match try std.text.from_utf8_slice(root) {
+        .Ok(path) => std.hot.box_new_shared<Scan>(provide { Kernel } { Scan.new(path, threads.to_u64(), raw != 0) })
+        .Err(_) => 0
+    }
+}
+
+/// Lists a folder without entering it. `path` is relative to the root with `/` between folders.
+@export("bt_exclude")
+pub fn c_exclude(handle: u64, path: [u8]) -> i32 {
+    let text = std.text.from_utf8_lossy(path)
+    match std.hot.try_with_box_mut<Scan, ()>(handle, { mut s => s.exclude(text) }) {
+        .Some(_) => 1
+        .None => 0
+    }
+}
+
+/// Scans for a short while: 1 means call again, 2 means the tree is complete.
+@export("bt_step")
+pub fn c_step(handle: u64, mut progress: Progress) -> i32 {
+    match move std.hot.try_box_take<Scan>(handle) {
+        .Some(scan) => {
+            let more = provide { std.tasks.PoolTasks, Kernel, std.os.Libc, DarwinBulk } { scan.step() }
+            progress = scan.walk.progress
+            std.hot.box_put<Scan>(handle, move scan)
+            if more { 1 } else { 2 }
+        }
+        .None => 0
+    }
+}
+
+/// Where a finished tree lives, mirrored by `View` in `engine/src/scan.rs`.
+@repr(C)
+@derive(Copy)
+pub struct View {
+    pub nodes: u64
+    pub node_count: u64
+    pub names: u64
+    pub name_bytes: u64
+    /// 1 when the tree came from the Master File Table.
+    pub method: u32
+}
+
+/// Lends a finished tree. Its memory stays in place until `bt_close`.
+@export("bt_view")
+pub fn c_view(handle: u64, mut out: View) -> i32 {
+    match std.hot.try_with_box<Scan, View>(handle, { s => provide { Memory } { view_of(s.walk) } }) {
+        .Some(view) => { out = view; 1 }
+        .None => 0
+    }
+}
+
+priv fn view_of(walk: Walk) -> View needs { Memory } {
+    View {
+        nodes: Memory.address_of_nodes(walk.nodes, walk.nodes, 0).raw(), node_count: walk.nodes.len(),
+        names: Memory.address_of_bytes(walk.names, walk.names, 0).raw(), name_bytes: walk.names.len(), method: if walk.from_mft { 1 } else { 0 },
+    }
+}
+
+@export("bt_close")
+pub fn c_close(handle: u64) {
+    match move std.hot.try_box_into_inner<Scan>(handle) {
+        .Some(scan) => provide { Kernel } { Scan.close(move scan) }
+        .None => ()
+    }
+}

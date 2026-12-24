@@ -1,0 +1,239 @@
+/// Decodes NTFS boot sectors and file records.
+///
+/// Everything here is untrusted input: a value that does not fit makes the rest of its record
+/// unreadable, never the scan.
+namespace bloodtree
+
+/// Marks a `FileRecord` that describes a file or folder in use.
+priv const RECORD_LIVE: u16 = 0x8000
+/// Marks a `FileRecord` that already has a node, so further names are hard links.
+priv const RECORD_PLACED: u16 = 0x4000
+priv const NODE_FLAGS: u16 = 0x0FFF
+
+priv const ROOT_RECORD: u32 = 5
+/// `$BadClus` has a stream as long as the volume that owns no real space.
+priv const BAD_CLUSTERS_RECORD: u32 = 8
+
+priv const ATTRIBUTE_STANDARD: u32 = 0x10
+priv const ATTRIBUTE_LIST: u32 = 0x20
+priv const ATTRIBUTE_NAME: u32 = 0x30
+priv const ATTRIBUTE_DATA: u32 = 0x80
+priv const ATTRIBUTE_REPARSE: u32 = 0xC0
+priv const ATTRIBUTE_END: u32 = 0xFFFF_FFFF
+
+/// The 8.3 alias of a name that is also stored in full.
+priv const DOS_NAME: u8 = 2
+/// Files packed by `compact /exe`, which Windows presents as ordinary files.
+priv const REPARSE_WOF: u32 = 0x8000_0017
+
+priv const SECTOR: u64 = 512
+/// Beyond what NTFS can address, so larger values are corrupt.
+priv const MAX_CLUSTERS: u64 = 0x100_0000_0000
+priv const MAX_FILE_BYTES: u64 = 0x100_0000_0000_0000
+
+@derive(Copy, Eq)
+priv struct Geometry { cluster: u64, record: u64, mft_at: u64 }
+
+@derive(Copy)
+priv struct FileRecord {
+    size: u64
+    allocated: u64
+    modified: u32
+    sequence: u16
+    flags: u16
+}
+
+priv const FREE_RECORD: FileRecord = FileRecord { size: 0, allocated: 0, modified: 0, sequence: 0, flags: 0 }
+
+/// One name of a file. `parent` is a record number while reading and a folder index while building.
+@derive(Copy)
+priv struct FileName { record: u32, parent: u32, name_off: u32, parent_sequence: u16, name_len: u16 }
+
+/// Attributes that did not fit into the record of the file they belong to.
+priv struct Extension { base: u32, base_sequence: u16, record: FileRecord, links: Vec<FileName>, names: std.bytes.Bytes }
+
+/// The contents of consecutive file records, starting at `first`.
+priv struct Chunk {
+    first: u64
+    records: Vec<FileRecord>
+    links: Vec<FileName>
+    names: std.bytes.Bytes
+    extensions: Vec<Extension>
+}
+
+@derive(Copy)
+priv struct Attribute { kind: u32, from: u64, to: u64, resident: bool, named: bool }
+
+/// Consecutive clusters of a file. A hole has no position.
+@derive(Copy)
+priv struct Run { clusters: u64, at: Option<u64> }
+
+priv fn power_of_two_within(x: u64, low: u64, high: u64) -> bool { x >= low && x <= high && x & (x - 1) == 0 }
+
+priv fn read_geometry(boot: [u8]) -> Option<Geometry> {
+    if boot.len() < SECTOR || !boot[3..11].eq(b"NTFS    ") { return .None }
+    let sector = std.bytes.load_u16_le(boot, 11).to_u64()
+    let per_cluster = boot[13].to_u64()
+    if per_cluster > 128 { per_cluster = if per_cluster >= 240 { 1u64 << (256 - per_cluster) } else { 0 } }
+    let cluster = sector * per_cluster
+    let per_record = boot[64].to_u64()
+    let record = if per_record < 128 { per_record * cluster } else if per_record >= 240 { 1u64 << (256 - per_record) } else { 0 }
+    let mft_cluster = std.bytes.load_u64_le(boot, 48)
+    let sane = power_of_two_within(cluster, 512, 2_097_152) && power_of_two_within(record, 1024, 4096) && mft_cluster < MAX_CLUSTERS
+    if sane { .Some(Geometry { cluster, record, mft_at: mft_cluster * cluster }) } else { .None }
+}
+
+/// Undoes the check bytes NTFS puts at the end of every sector. `false` means the record is not
+/// valid, or was read while Windows was writing it.
+priv fn repair_record(mut record: [u8]) -> bool {
+    if !record[0..4].eq(b"FILE") { return false }
+    let table = std.bytes.load_u16_le(record, 4).to_u64()
+    let sectors = record.len() / SECTOR
+    if std.bytes.load_u16_le(record, 6).to_u64() != sectors + 1 || table < 42 || table + 2 * (sectors + 1) > SECTOR - 2 { return false }
+    for i in 0..sectors {
+        let end = (i + 1) * SECTOR - 2
+        let saved = table + 2 * (i + 1)
+        let written = record[end] == record[table] && record[end + 1] == record[table + 1]
+        // Tools that save the table often undo the check bytes themselves.
+        let undone = record[end] == record[saved] && record[end + 1] == record[saved + 1]
+        if !written && !undone { return false }
+        record[end] = record[saved]
+        record[end + 1] = record[saved + 1]
+    }
+    true
+}
+
+priv fn first_attribute(record: [u8]) -> u64 { std.bytes.load_u16_le(record, 20).to_u64() }
+
+/// Returns the attribute at `at` and moves `at` behind it.
+priv fn next_attribute(record: [u8], mut at: u64) -> Option<Attribute> {
+    let end = std.num.min(std.bytes.load_u32_le(record, 24).to_u64(), record.len())
+    if at + 24 > end { return .None }
+    let kind = std.bytes.load_u32_le(record, at)
+    let length = std.bytes.load_u32_le(record, at + 4).to_u64()
+    let resident = record[at + 8] == 0
+    let header: u64 = if resident { 24 } else { 64 }
+    if kind == ATTRIBUTE_END || length < header || length % 8 != 0 || length > end - at { return .None }
+    let from = at
+    at += length
+    .Some(Attribute { kind, from, to: at, resident, named: record[from + 9] != 0 })
+}
+
+/// The bytes of an attribute stored inside the record, or nothing when they do not fit.
+priv fn resident_value(record: [u8], a: Attribute) -> [u8] {
+    let from = a.from + std.bytes.load_u16_le(record, a.from + 20).to_u64()
+    let length = std.bytes.load_u32_le(record, a.from + 16).to_u64()
+    if !a.resident || from + length > a.to { return record[0..0] }
+    record[from..from + length]
+}
+
+priv fn first_run(record: [u8], a: Attribute) -> u64 { a.from + std.bytes.load_u16_le(record, a.from + 32).to_u64() }
+
+/// Decodes the run at `at` and moves `at` behind it. `position` is the cluster the last run began at.
+priv fn next_run(record: [u8], a: Attribute, mut at: u64, mut position: u64) -> Option<Run> {
+    if at >= a.to || record[at] == 0 { return .None }
+    let length_bytes = (record[at] & 15).to_u64()
+    let offset_bytes = (record[at] >> 4).to_u64()
+    if length_bytes == 0 || length_bytes > 8 || offset_bytes > 8 || at + 1 + length_bytes + offset_bytes > a.to { return .None }
+    let clusters = little_endian(record[at + 1..at + 1 + length_bytes])
+    let offset = record[at + 1 + length_bytes..at + 1 + length_bytes + offset_bytes]
+    at += 1 + length_bytes + offset_bytes
+    if clusters == 0 || clusters > MAX_CLUSTERS { return .None }
+    if offset_bytes == 0 { return .Some(Run { clusters, at: .None }) }
+    position = position.wrapping_add(sign_extended(offset))
+    if position > MAX_CLUSTERS { return .None }
+    .Some(Run { clusters, at: .Some(position) })
+}
+
+priv fn little_endian(bytes: [u8]) -> u64 {
+    let x: u64 = 0
+    for i in 0..bytes.len() { x = x | (bytes[i].to_u64() << (8 * i)) }
+    x
+}
+
+priv fn sign_extended(bytes: [u8]) -> u64 {
+    let x = little_endian(bytes)
+    if bytes.len() == 8 || bytes[bytes.len() - 1] < 0x80 { return x }
+    x | (std.u64.MAX << (8 * bytes.len()))
+}
+
+/// Clusters this attribute really occupies, leaving out holes.
+priv fn occupied_clusters(record: [u8], a: Attribute) -> u64 {
+    let at = first_run(record, a)
+    let position: u64 = 0
+    let total: u64 = 0
+    while next_run(record, a, mut at, mut position) is .Some(run) {
+        if run.at is .Some(_) { total += run.clusters }
+        if total > MAX_CLUSTERS { return 0 }
+    }
+    total
+}
+
+/// Adds what one record says to `out`. Space counts every stream and every folder index.
+priv fn read_record(mut record: [u8], number: u32, cluster: u64, mut out: Chunk) {
+    let live = repair_record(mut record) && std.bytes.load_u16_le(record, 22) & 1 != 0
+    if !live {
+        out.records.push(FREE_RECORD)
+        return
+    }
+    let base = std.bytes.load_u64_le(record, 32)
+    if base == 0 {
+        let found = read_attributes(record, number, cluster, mut out.links, mut out.names)
+        out.records.push(found)
+        return
+    }
+    out.records.push(FREE_RECORD)
+    let x = Extension { base: base.to_u32(), base_sequence: (base >> 48).to_u16(), record: FREE_RECORD, links: [], names: std.bytes.Bytes.new() }
+    if (base & 0xFFFF_FFFF_FFFF) > 0xFFFF_FFFF { return }
+    let base_number = x.base
+    x.record = read_attributes(record, base_number, cluster, mut x.links, mut x.names)
+    out.extensions.push(move x)
+}
+
+/// `number` is the record of the file these attributes belong to.
+priv fn read_attributes(record: [u8], number: u32, cluster: u64, mut links: Vec<FileName>, mut names: std.bytes.Bytes) -> FileRecord {
+    let is_dir = std.bytes.load_u16_le(record, 22) & 2 != 0
+    let out = FileRecord {
+        size: 0, allocated: 0, modified: 0, sequence: std.bytes.load_u16_le(record, 16),
+        flags: RECORD_LIVE | (if is_dir { FLAG_DIR } else { 0 }),
+    }
+    let clusters: u64 = 0
+    let packed = false
+    let at = first_attribute(record)
+    while next_attribute(record, mut at) is .Some(a) {
+        if !a.resident && number != BAD_CLUSTERS_RECORD { clusters += occupied_clusters(record, a) }
+        let value = resident_value(record, a)
+        if a.kind == ATTRIBUTE_STANDARD && value.len() >= 36 {
+            out.modified = unix_seconds(std.bytes.load_u64_le(value, 8))
+            out.flags = out.flags | (attribute_flags(std.bytes.load_u32_le(value, 32)) & ~FLAG_DIR)
+        } else if a.kind == ATTRIBUTE_NAME && value.len() >= 66 {
+            read_name(value, number, mut links, mut names)
+        } else if a.kind == ATTRIBUTE_DATA && !a.named && !is_dir {
+            let starts_file = a.resident || std.bytes.load_u64_le(record, a.from + 16) == 0
+            let size = if a.resident { value.len() } else { std.bytes.load_u64_le(record, a.from + 48) }
+            if starts_file && size <= MAX_FILE_BYTES { out.size = size }
+        } else if a.kind == ATTRIBUTE_REPARSE && value.len() >= 8 {
+            let tag = std.bytes.load_u32_le(value, 0)
+            if tag & REPARSE_NAME_SURROGATE != 0 { out.flags = out.flags | FLAG_LINK }
+            packed = tag == REPARSE_WOF
+        }
+    }
+    if packed { out.flags = out.flags & ~FLAG_SPARSE }
+    out.allocated = std.num.min(clusters, MAX_CLUSTERS) * cluster
+    out
+}
+
+priv fn read_name(value: [u8], number: u32, mut links: Vec<FileName>, mut names: std.bytes.Bytes) {
+    let end = 66 + value[64].to_u64() * 2
+    let parent = std.bytes.load_u64_le(value, 0)
+    if value[65] == DOS_NAME || end > value.len() || end == 66 { return }
+    let name_off = names.len()
+    push_utf16(mut names, value[66..end])
+    links.push(FileName {
+        record: number,
+        parent: if (parent & 0xFFFF_FFFF_FFFF) < 0xFFFF_FFFF { parent.to_u32() } else { 0xFFFF_FFFF },
+        name_off: name_off.to_u32(),
+        parent_sequence: (parent >> 48).to_u16(),
+        name_len: (names.len() - name_off).to_u16(),
+    })
+}

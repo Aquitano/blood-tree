@@ -1,0 +1,68 @@
+/// Lists one directory on Linux with `getdents64` and one `statx` per entry.
+namespace bloodtree
+
+priv const AT_NO_AUTOMOUNT: i32 = 0x800
+priv const STATX_MODE: u32 = 2
+
+priv const STATX_ATTR_COMPRESSED: u64 = 0x4
+priv const STATX_ATTR_IMMUTABLE: u64 = 0x10
+priv const STATX_ATTR_ENCRYPTED: u64 = 0x800
+/// Also set on bind mounts of the same device, which a device number cannot tell apart.
+priv const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000
+
+priv const DT_DIR: u8 = 4
+priv const DENTS_BUFFER_BYTES: u64 = 32768
+
+priv fn list_dir_linux(job: DirJob) -> Listing needs { std.os.Libc } {
+    let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
+    let dir = open_posix_dir(job.posix_path) catch { std.os.Errno { .. } => return out }
+    out.complete = read_linux_dir(dir, job, mut out) catch { std.os.Errno { .. } => false }
+    std.os.DirFd.close_quiet(move dir)
+    out
+}
+
+/// Returns whether every entry could be described.
+priv fn read_linux_dir(dir: std.os.DirFd, job: DirJob, mut out: Listing) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let stx = std.os.zero_statx()
+    let dev = job.dev
+    if dev == 0 {
+        dir.statx_self(std.os.STATX_TYPE, mut stx)?
+        dev = stx.dev()
+    }
+    let buf = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
+    let complete = true
+    while cursor.next(dir, mut buf, DENTS_BUFFER_BYTES)? is .Some(found) {
+        let name_end = found.name_off + found.name_len
+        let error = stat_linux(dir, buf, found, mut stx)
+        if error == std.os.ENOENT { continue }
+        let st = if error == 0 { linux_stat(stx, dev) } else {
+            complete = false
+            undescribed_stat(found.dtype == DT_DIR)
+        }
+        push_posix_entry(mut out, job.posix_path, dev, buf.view_range(found.name_off, name_end), st)
+    }
+    complete
+}
+
+/// Returns the errno, or 0.
+priv fn stat_linux(dir: std.os.DirFd, buf: std.bytes.Bytes, found: std.os.RawDirent, mut stx: std.os.StatxBuf) -> i32 needs { std.os.Libc } {
+    let flags = std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_STATX_DONT_SYNC | AT_NO_AUTOMOUNT
+    try {
+        dir.statx_in(buf, found.name_off, found.name_len, flags, std.os.STATX_LITE_MTIME | STATX_MODE, mut stx)?
+        0
+    } catch { std.os.Errno { code } => code }
+}
+
+priv fn linux_stat(stx: std.os.StatxBuf, dir_dev: u64) -> PosixStat {
+    let dev = stx.dev()
+    let allocated = stx.blocks * 512
+    let flags: u16 = 0
+    if stx.attributes & STATX_ATTR_COMPRESSED != 0 { flags = flags | FLAG_COMPRESSED }
+    if stx.attributes & STATX_ATTR_ENCRYPTED != 0 { flags = flags | FLAG_ENCRYPTED }
+    if stx.attributes & STATX_ATTR_IMMUTABLE != 0 { flags = flags | FLAG_READ_ONLY }
+    PosixStat {
+        mode: stx.mode, links: stx.nlink, dev, inode: stx.ino, size: stx.size, allocated,
+        modified: stx.mtime_sec, flags, elsewhere: dev != dir_dev || stx.attributes & STATX_ATTR_MOUNT_ROOT != 0,
+    }
+}

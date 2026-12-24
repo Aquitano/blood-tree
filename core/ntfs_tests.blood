@@ -1,0 +1,129 @@
+namespace bloodtree
+
+priv const RECORD_BYTES: u64 = 1024
+priv const CLUSTER: u64 = 4096
+
+/// Builds one file record the way NTFS stores it, check bytes included.
+priv fn stored_record(sequence: u16, flags: u16, base: u64, attributes: Vec<Vec<u8>>) -> Vec<u8> {
+    let r = Vec.zeroed_u8(RECORD_BYTES)
+    r.copy_from_slice(0, b"FILE", 0, 4)
+    r.put_u16_le(4, 48)
+    r.put_u16_le(6, 3)
+    r.put_u16_le(16, sequence)
+    r.put_u16_le(20, 56)
+    r.put_u16_le(22, flags)
+    r.put_u64_le(32, base)
+    let at: u64 = 56
+    for a in attributes {
+        r.copy_from_slice(at, a, 0, a.len())
+        at += a.len()
+    }
+    r.put_u32_le(at, ATTRIBUTE_END)
+    r.put_u32_le(24, at.to_u32() + 8)
+    r.put_u16_le(48, 7)
+    for i in 0..2u64 {
+        let end = (i + 1) * SECTOR - 2
+        r.put_u16_le(50 + 2 * i, std.bytes.load_u16_le(r, end))
+        r.put_u16_le(end, 7)
+    }
+    r
+}
+
+priv fn resident(kind: u32, value: [u8]) -> Vec<u8> {
+    let a = Vec.zeroed_u8((24 + value.len() + 7) / 8 * 8)
+    let length = a.len().to_u32()
+    a.put_u32_le(0, kind)
+    a.put_u32_le(4, length)
+    a.put_u32_le(16, value.len().to_u32())
+    a.put_u16_le(20, 24)
+    a.copy_from_slice(24, value, 0, value.len())
+    a
+}
+
+priv fn named(parent: u64, parent_sequence: u64, kind: u8, name: str) -> Vec<u8> {
+    let value = Vec.zeroed_u8(66 + name.len() * 2)
+    value.put_u64_le(0, parent | (parent_sequence << 48))
+    value[64] = name.len().to_u8()
+    value[65] = kind
+    for i in 0..name.len() { value[66 + i * 2] = name.byte(i) }
+    resident(ATTRIBUTE_NAME, value)
+}
+
+priv fn data_runs(size: u64, runs: [u8]) -> Vec<u8> {
+    let a = Vec.zeroed_u8(64 + (runs.len() + 8) / 8 * 8)
+    let length = a.len().to_u32()
+    a.put_u32_le(0, ATTRIBUTE_DATA)
+    a.put_u32_le(4, length)
+    a[8] = 1
+    a.put_u16_le(32, 64)
+    a.put_u64_le(48, size)
+    a.copy_from_slice(64, runs, 0, runs.len())
+    a
+}
+
+/// A table with a root folder at record 5 and `user` from record 24 on.
+priv fn tree_of(user: Vec<Vec<u8>>) -> Built {
+    let c = Chunk { first: 0, records: [], links: [], names: std.bytes.Bytes.new(), extensions: [] }
+    for i in 0..FIRST_USER_RECORD {
+        let r = if i == ROOT_RECORD { stored_record(5, 3, 0, [named(5, 5, 3, ".")]) } else { Vec.zeroed_u8(RECORD_BYTES) }
+        read_record(mut r, i, CLUSTER, mut c)
+    }
+    for i in 0..user.len() {
+        let r = user[i].clone()
+        read_record(mut r, FIRST_USER_RECORD + i.to_u32(), CLUSTER, mut c)
+    }
+    let mft = Mft { path: [], cluster: CLUSTER, record: RECORD_BYTES, records: 0, extents: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
+    keep_chunk(mut mft, move c)
+    let exclude: Vec<Exclude> = []
+    let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return Built { nodes: [], names: std.bytes.Bytes.new() } }
+    roll_up(mut tree.nodes)
+    move tree
+}
+
+priv fn listed(t: Built) -> str {
+    let out = ""
+    for i in 1..t.nodes.len() {
+        let n = t.nodes[i]
+        let name = t.names.to_str_range(n.name_off.to_u64(), n.name_off.to_u64() + n.name_len.to_u64()) ?? "?"
+        out.push("${n.parent}/$name ${n.size} ${n.allocated / CLUSTER}${if n.flags & FLAG_HARD_LINK != 0 { " again" } else { "" }}\n")
+    }
+    out
+}
+
+test "a table becomes a tree with holes, hard links and overflowing records counted right" {
+    // 3 clusters at 100, a hole of 5, then 2 clusters 50 before the first run.
+    let runs: [u8; 8] = b"\x11\x03\x64\x01\x05\x11\x02\xCE"
+    let t = tree_of([
+        stored_record(1, 3, 0, [named(5, 5, 1, "folder")]),
+        stored_record(1, 1, 0, [named(24, 1, DOS_NAME, "LONGNA~1"), named(24, 1, 1, "long name"), data_runs(40000, runs)]),
+        stored_record(1, 1, 25 | (1u64 << 48), [named(5, 5, 1, "other name")]),
+        stored_record(1, 1, 0, [named(24, 1, 3, "tiny"), resident(ATTRIBUTE_DATA, b"hello")]),
+    ])
+    assert listed(t) == "0/folder 40005 5\n0/other name 40000 5 again\n1/long name 40000 5\n1/tiny 5 0\n"
+    assert t.nodes[0].size == 40005 && t.nodes[0].files == 3
+}
+
+test "deleted, torn and stale records are left out and orphans stay visible" {
+    let torn = stored_record(1, 1, 0, [named(5, 5, 1, "torn")])
+    torn[510] = 9
+    let t = tree_of([
+        stored_record(3, 3, 0, [named(5, 5, 1, "new folder")]),
+        stored_record(1, 0, 0, [named(5, 5, 1, "deleted")]),
+        move torn,
+        stored_record(1, 1, 0, [named(24, 2, 1, "lost")]),
+        stored_record(1, 1, 24 | (2u64 << 48), [named(5, 5, 1, "stale")]),
+    ])
+    assert listed(t) == "0/[Orphaned files] 0 0\n0/new folder 0 0\n1/lost 0 0\n"
+}
+
+test "folders inside each other and lengths past the record do not stop the scan" {
+    let long = stored_record(1, 1, 0, [named(5, 5, 1, "long"), data_runs(5, b"\x88\xFF\xFF")])
+    long.put_u32_le(60, 0xFFFF_FFF8)
+    let t = tree_of([
+        stored_record(1, 3, 0, [named(25, 1, 1, "a")]),
+        stored_record(1, 3, 0, [named(24, 1, 1, "b")]),
+        move long,
+        stored_record(1, 1, 0, [named(5, 5, 1, "fine"), data_runs(5, b"\x88\xFF\xFF")]),
+    ])
+    assert listed(t) == "0/fine 5 0\n"
+}

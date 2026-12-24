@@ -1,0 +1,15 @@
+Package {
+    name: "bloodtree"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    caps: [.Scheduler]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "bt_*", "memmove", "NtOpenFile", "NtDuplicateObject", "CreateFileW", "GetFileInformationByHandleEx",
+            "DeviceIoControl", "GetDiskFreeSpaceExW", "CloseHandle", "GetLastError", "ReadFile", "GetFileSizeEx",
+            "getattrlistbulk",
+        ]
+        windows: Link { libs: ["ntdll"] }
+    }
+}

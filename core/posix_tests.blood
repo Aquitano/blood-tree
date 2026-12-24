@@ -1,0 +1,87 @@
+namespace bloodtree
+
+/// A `getattrlistbulk` record as the kernel lays it out: attributes in bit order, name last.
+priv fn bulk_record(name: str, error: u32, kind: u32, raw_flags: u32, mount_status: u32) -> std.bytes.Bytes {
+    let is_dir = kind == TYPE_DIR
+    let common = ATTR_RETURNED | ATTR_ERROR | ATTR_NAME | (if error == 0 { COMMON_NEEDED } else { 0 })
+    let b = std.bytes.Bytes.new()
+    let header: [u32; 7] = [
+        0, common, 0, if is_dir { ATTR_DIR_MOUNT_STATUS } else { 0 }, if is_dir || error != 0 { 0 } else { FILE_NEEDED }, 0, error,
+    ]
+    for word in header { b.push_u32_le(word) }
+    let name_ref = b.len()
+    b.push_u32_le(0)
+    b.push_u32_le(name.len().to_u32() + 1)
+    if error == 0 {
+        b.push_u32_le(16777230)
+        b.push_u32_le(kind)
+        b.push_u64_le(1_700_000_000)
+        b.push_u64_le(500)
+        b.push_u32_le(0x81A4)
+        b.push_u32_le(raw_flags)
+        b.push_u64_le(42)
+        if is_dir { b.push_u32_le(mount_status) } else {
+            b.push_u32_le(2)
+            b.push_u64_le(8192)
+            b.push_u64_le(5000)
+        }
+    }
+    let name_at = b.len()
+    b.push_str(name)
+    b.push_byte(0)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b.put_u32_le(0, b.len().to_u32())
+    b.put_u32_le(name_ref, (name_at - name_ref).to_u32())
+    b
+}
+
+priv fn empty_listing() -> Listing {
+    Listing { node: 0, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: true }
+}
+
+test "a bulk record becomes an entry with its size, date and link identity" {
+    let record = bulk_record("a.bin", 0, TYPE_FILE, UF_COMPRESSED, 0)
+    let .Some(entry) = decode_record(record) else { assert false; return }
+    let .Some(st) = entry.stat else { assert false; return }
+    let out = empty_listing()
+    push_posix_entry(mut out, b"/", 0, record.view_range(entry.name_at, entry.name_at + entry.name_len), st)
+
+    let e = out.entries[0]
+    assert out.names.to_str()? == "a.bin"
+    assert e.size == 5000 && e.allocated == 8192 && e.modified == 1_700_000_000
+    assert e.id == FileId { lo: 42, hi: 16777230 }
+    assert e.flags == FLAG_COMPRESSED
+}
+
+test "mount points and folders kept in iCloud are listed but not entered" {
+    let cases: Vec<(u32, u32, u64)> = [(0, 0, 1), (0, 1, 0), (SF_DATALESS, 0, 0)]
+    for case in cases {
+        let .Some(entry) = decode_record(bulk_record("dir", 0, TYPE_DIR, case.0, case.1)) else { assert false; return }
+        let .Some(st) = entry.stat else { assert false; return }
+        let out = empty_listing()
+        push_posix_entry(mut out, b"/", 0, b"dir", st)
+        assert out.entries[0].flags & FLAG_DIR != 0
+        assert out.dirs.len() == case.2
+    }
+}
+
+test "a record the volume could not describe keeps its name, and a cut one is refused" {
+    let record = bulk_record("odd", 5, TYPE_FILE, 0, 0)
+    let .Some(entry) = decode_record(record) else { assert false; return }
+    assert entry.stat.is_none()
+    assert std.bytes.eq(record.view_range(entry.name_at, entry.name_at + entry.name_len), b"odd")
+    assert decode_record(record.view_range(0, 30)).is_none()
+}
+
+test "names that are not UTF-8 are replaced while the path keeps the real bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a")
+    raw.push_byte(0xFF)
+    let out = empty_listing()
+    let st = undescribed_stat(true)
+    st.flags = 0
+    push_posix_entry(mut out, b"/tmp", 7, raw, st)
+    assert out.names.to_str()? == "a\u{FFFD}"
+    assert std.bytes.eq(out.dirs[0].posix_path, b"/tmp/a\xFF")
+    assert out.dirs[0].dev == 7
+}

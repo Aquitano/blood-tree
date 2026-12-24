@@ -1,0 +1,176 @@
+/// Lists one directory on macOS with `getattrlistbulk`, which returns names and sizes together, or
+/// with one `fstatat` per entry on volumes that do not support it.
+namespace bloodtree
+
+@repr(C)
+@derive(Copy)
+priv struct AttrList { count: u16, reserved: u16, common: u32, volume: u32, dir: u32, file: u32, fork_attrs: u32 }
+
+@target(os: "macos")
+priv shareable extern service DarwinBulk {
+    fn list(dir: i32, attrs: AttrList, mut buf: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+priv const ATTR_NAME: u32 = 0x1
+priv const ATTR_DEVICE: u32 = 0x2
+priv const ATTR_TYPE: u32 = 0x8
+priv const ATTR_MODIFIED: u32 = 0x400
+priv const ATTR_MODE: u32 = 0x2_0000
+priv const ATTR_FLAGS: u32 = 0x4_0000
+priv const ATTR_INODE: u32 = 0x200_0000
+priv const ATTR_ERROR: u32 = 0x2000_0000
+priv const ATTR_RETURNED: u32 = 0x8000_0000
+priv const COMMON_NEEDED: u32 = ATTR_NAME | ATTR_DEVICE | ATTR_TYPE | ATTR_MODIFIED | ATTR_MODE | ATTR_FLAGS | ATTR_INODE
+
+priv const ATTR_DIR_MOUNT_STATUS: u32 = 0x4
+priv const ATTR_FILE_LINKS: u32 = 0x1
+priv const ATTR_FILE_ALLOCATED: u32 = 0x4
+priv const ATTR_FILE_SIZE: u32 = 0x200
+priv const FILE_NEEDED: u32 = ATTR_FILE_LINKS | ATTR_FILE_ALLOCATED | ATTR_FILE_SIZE
+
+priv const BULK_ATTRS: AttrList = AttrList {
+    count: 5, reserved: 0, common: COMMON_NEEDED | ATTR_ERROR | ATTR_RETURNED, volume: 0,
+    dir: ATTR_DIR_MOUNT_STATUS, file: FILE_NEEDED, fork_attrs: 0,
+}
+/// `FSOPT_NOFOLLOW | FSOPT_RETURN_REALDEV`
+priv const BULK_OPTIONS: u64 = 0x201
+priv const BULK_BUFFER_BYTES: u64 = 65536
+
+priv const TYPE_FILE: u32 = 1
+priv const TYPE_DIR: u32 = 2
+priv const TYPE_SYMLINK: u32 = 5
+
+priv const UF_IMMUTABLE: u32 = 0x2
+priv const UF_COMPRESSED: u32 = 0x20
+priv const UF_HIDDEN: u32 = 0x8000
+priv const SF_IMMUTABLE: u32 = 0x2_0000
+priv const SF_DATALESS: u32 = 0x4000_0000
+
+/// One decoded record. `stat` is empty when the volume left out something the scan needs.
+priv struct BulkEntry { name_at: u64, name_len: u64, stat: Option<PosixStat> }
+
+priv fn list_dir_macos(job: DirJob) -> Listing needs { std.os.Libc, DarwinBulk } {
+    let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
+    let dir = open_posix_dir(job.posix_path) catch { std.os.Errno { .. } => return out }
+    out.complete = read_macos_dir(dir, job.posix_path, mut out) catch { std.os.Errno { .. } => false }
+    std.os.DirFd.close_quiet(move dir)
+    out
+}
+
+/// Returns whether every entry could be described.
+priv fn read_macos_dir(dir: std.os.DirFd, path: [u8], mut out: Listing) -> bool needs { std.os.Libc, DarwinBulk } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(BULK_BUFFER_BYTES)
+    let complete = true
+    loop {
+        let count = match try DarwinBulk.list(dir.raw_fd(), BULK_ATTRS, mut buf.slice_mut(0, BULK_BUFFER_BYTES), BULK_OPTIONS) {
+            .Ok(n) => n
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                let unsupported = e.code == std.os.ENOTSUP || e.code == std.os.EINVAL
+                if unsupported && out.entries.is_empty() { return read_macos_dir_slowly(dir, path, mut out)? }
+                fail e
+            }
+        }
+        if count == 0 { return complete }
+        let at: u64 = 0
+        for _ in 0..count {
+            let end = at + std.bytes.load_u32_le(buf, at).to_u64()
+            let .Some(entry) = decode_record(buf.view_range(at, end)) else { fail std.os.Errno { code: std.os.EINVAL } }
+            let name_at = at + entry.name_at
+            let st = if entry.stat.is_some() { entry.stat } else { stat_macos(dir, buf, name_at, entry.name_len, macos_device(dir)?) }
+            complete = push_macos_entry(mut out, path, buf.view_range(name_at, name_at + entry.name_len), st) && complete
+            at = end
+        }
+    }
+}
+
+priv fn read_macos_dir_slowly(dir: std.os.DirFd, path: [u8], mut out: Listing) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let dev = macos_device(dir)?
+    let buf = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
+    let complete = true
+    while cursor.next(dir, mut buf, BULK_BUFFER_BYTES)? is .Some(found) {
+        let st = stat_macos(dir, buf, found.name_off, found.name_len, dev)
+        complete = push_macos_entry(mut out, path, buf.view_range(found.name_off, found.name_off + found.name_len), st) && complete
+    }
+    complete
+}
+
+priv fn macos_device(dir: std.os.DirFd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_dev(dir.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_REALDEV)?)
+}
+
+priv fn push_macos_entry(mut out: Listing, path: [u8], name: [u8], st: Option<PosixStat>) -> bool {
+    push_posix_entry(mut out, path, 0, name, st ?? undescribed_stat(false))
+    st.is_some()
+}
+
+/// `dir_dev` marks entries on another device as mount points.
+priv fn stat_macos(dir: std.os.DirFd, buf: std.bytes.Bytes, name_at: u64, name_len: u64, dir_dev: u64) -> Option<PosixStat> needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    try {
+        dir.fstatat_in(buf, name_at, name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW | std.os.AT_REALDEV)?
+    } catch { std.os.Errno { .. } => return .None }
+    let dev = std.sys.stat_dev(st)
+    .Some(PosixStat {
+        mode: std.sys.stat_mode(st),
+        links: std.sys.stat_nlink(st).to_u32(),
+        dev,
+        inode: std.sys.stat_ino(st),
+        size: std.num.max(std.sys.stat_size(st), 0).to_u64(),
+        allocated: std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512,
+        modified: std.sys.stat_mtime(st).sec,
+        flags: macos_flags(std.sys.stat_flags(st)),
+        elsewhere: dev != dir_dev,
+    })
+}
+
+/// Decodes one record: its length, five bitmaps saying which attributes follow, then those
+/// attributes in ascending bit order, except that the error comes first. `.None` means the record
+/// is malformed.
+priv fn decode_record(record: [u8]) -> Option<BulkEntry> {
+    let r = std.bytes.Reader.new(record)
+    r.skip(4)?
+    let common = r.u32_le()?
+    r.skip(4)?
+    let dir = r.u32_le()?
+    let file = r.u32_le()?
+    r.skip(4)?
+    let error = optional_u32(mut r, common & ATTR_ERROR)?
+    if common & ATTR_NAME == 0 { return .None }
+    let name_at = r.pos() + r.u32_le()?.to_u64()
+    let name_len = r.u32_le()?.to_u64()
+    if name_len < 2 || name_at + name_len > record.len() { return .None }
+    let device = optional_u32(mut r, common & ATTR_DEVICE)?
+    let kind = optional_u32(mut r, common & ATTR_TYPE)?
+    let modified = optional_u64(mut r, common & ATTR_MODIFIED)?
+    let _nanoseconds = optional_u64(mut r, common & ATTR_MODIFIED)?
+    let mode = optional_u32(mut r, common & ATTR_MODE)?
+    let raw_flags = optional_u32(mut r, common & ATTR_FLAGS)?
+    let inode = optional_u64(mut r, common & ATTR_INODE)?
+    let mount_status = optional_u32(mut r, dir & ATTR_DIR_MOUNT_STATUS)?
+    let links = optional_u32(mut r, file & ATTR_FILE_LINKS)?
+    let allocated = optional_u64(mut r, file & ATTR_FILE_ALLOCATED)?
+    let size = optional_u64(mut r, file & ATTR_FILE_SIZE)?
+
+    let is_described = error == 0 && common & COMMON_NEEDED == COMMON_NEEDED && (kind == TYPE_DIR || file & FILE_NEEDED == FILE_NEEDED)
+    let kind_bits = if kind == TYPE_DIR { MODE_DIR } else if kind == TYPE_SYMLINK { MODE_SYMLINK } else if kind == TYPE_FILE { MODE_FILE } else { 0 }
+    let st = PosixStat {
+        mode: (mode & 0xFFF).to_u16() | kind_bits, links, dev: device.to_u64(), inode, size, allocated,
+        modified: modified.to_i64(), flags: macos_flags(raw_flags), elsewhere: mount_status != 0,
+    }
+    .Some(BulkEntry { name_at, name_len: name_len - 1, stat: if is_described { .Some(st) } else { .None } })
+}
+
+priv fn optional_u32(mut r: std.bytes.Reader, present: u32) -> Option<u32> { if present != 0 { r.u32_le() } else { .Some(0) } }
+
+priv fn optional_u64(mut r: std.bytes.Reader, present: u32) -> Option<u64> { if present != 0 { r.u64_le() } else { .Some(0) } }
+
+priv fn macos_flags(raw: u32) -> u16 {
+    let flags: u16 = 0
+    if raw & (UF_IMMUTABLE | SF_IMMUTABLE) != 0 { flags = flags | FLAG_READ_ONLY }
+    if raw & UF_COMPRESSED != 0 { flags = flags | FLAG_COMPRESSED }
+    if raw & UF_HIDDEN != 0 { flags = flags | FLAG_HIDDEN }
+    if raw & SF_DATALESS != 0 { flags = flags | FLAG_OFFLINE }
+    flags
+}

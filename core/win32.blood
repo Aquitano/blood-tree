@@ -1,0 +1,291 @@
+/// Lists one directory through the Windows kernel, reading names, sizes and file ids in one call.
+namespace bloodtree
+
+@target(os: "windows")
+priv shareable extern service Kernel {
+    /// Copies nothing and returns its first argument, which is how a slice gives up its address.
+    fn address_bytes(@ptr of: [u8], @ptr same: [u8], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn address_utf16(@ptr of: [u16], @ptr same: [u16], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn address_words(@ptr of: [u64], @ptr same: [u64], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn open_relative(mut handle: u64, access: u32, @ptr attributes: [u64], mut status: IoStatus, share: u32, options: u32) -> i32 = "NtOpenFile";
+    fn duplicate(from_process: u64, handle: u64, to_process: u64, mut copy: u64, access: u32, inherit: u32, options: u32) -> i32 = "NtDuplicateObject";
+    fn file_info(handle: u64, class: u32, @ptr mut buf: [u8], size: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read_file(handle: u64, @ptr mut buf: [u8], size: u32, mut done: u32, mut position: Overlapped) -> i32 = "ReadFile";
+    fn file_size(handle: u64, mut size: u64) -> i32 = "GetFileSizeEx";
+    fn control(handle: u64, code: u32, @ptr input: [u8], input_size: u32, @ptr mut output: [u8], output_size: u32, mut written: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn disk_space(@ptr path: [u16], mut free_to_caller: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+}
+
+@repr(C)
+@derive(Copy)
+priv struct IoStatus { status: u64, information: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Overlapped { status: u64, information: u64, offset: u64, event: u64 }
+
+priv const FILE_LIST_DIRECTORY: u32 = 0x1
+priv const FILE_READ_ATTRIBUTES: u32 = 0x80
+priv const SYNCHRONIZE: u32 = 0x10_0000
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+priv const GENERIC_READ: u32 = 0x8000_0000
+/// Skips the system cache, which needs whole pages in memory and on disk.
+priv const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000
+priv const NT_SYNCHRONOUS: u32 = 0x20
+/// Uses the backup privilege when the process holds it.
+priv const NT_FOR_BACKUP: u32 = 0x4000
+priv const OBJ_CASE_INSENSITIVE: u64 = 0x40
+priv const DUPLICATE_SAME_ACCESS: u32 = 2
+priv const ERROR_NO_MORE_FILES: u32 = 18
+priv const THIS_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x9_0064
+priv const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x2D_1400
+priv const SEEK_PENALTY_PROPERTY: u8 = 7
+
+priv const ATTRIBUTE_DIRECTORY: u32 = 0x10
+priv const ATTRIBUTE_REPARSE_POINT: u32 = 0x400
+/// Set on tags that point somewhere else, unlike cloud placeholders and deduplicated files.
+priv const REPARSE_NAME_SURROGATE: u32 = 0x2000_0000
+
+/// Windows attribute bits and the node flag each one sets.
+priv const ATTRIBUTE_FLAGS: [(u32, u16); 9] = [
+    (0x10, FLAG_DIR), (0x1, FLAG_READ_ONLY), (0x2, FLAG_HIDDEN), (0x4, FLAG_SYSTEM), (0x20, FLAG_ARCHIVE),
+    (0x800, FLAG_COMPRESSED), (0x4000, FLAG_ENCRYPTED), (0x200, FLAG_SPARSE), (0x0040_1000, FLAG_OFFLINE),
+]
+priv const SECONDS_1601_TO_1970: u64 = 11_644_473_600
+
+priv const LIST_BUFFER_BYTES: u64 = 65536
+
+/// More workers than this only wait for each other inside the NTFS and antivirus drivers.
+priv const SSD_WORKERS: u64 = 6
+/// Enough to keep a spinning disk busy without sending its head back and forth.
+priv const SEEKING_WORKERS: u64 = 2
+priv const NETWORK_WORKERS: u64 = 16
+
+/// Where one of the directory record types keeps the fields that differ between them.
+@derive(Copy)
+priv struct RecordLayout { class: u32, reparse_tag: u64, file_id: Option<u64>, name: u64 }
+
+/// `FILE_ID_EXTD_DIR_INFO`
+priv const WITH_FILE_ID: RecordLayout = RecordLayout { class: 19, reparse_tag: 68, file_id: .Some(72), name: 88 }
+/// `FILE_FULL_DIR_INFO`, for file systems without 128-bit ids such as UDF and FAT.
+priv const WITHOUT_FILE_ID: RecordLayout = RecordLayout { class: 14, reparse_tag: 64, file_id: .None, name: 68 }
+priv const FILE_COMPRESSION_INFO: u32 = 8
+
+priv fn drop_job(job: DirJob) needs { Kernel } {
+    if job.parent != 0 { let _ = Kernel.close(job.parent) }
+}
+
+/// `\\?\C:\x` is spelled `\??\C:\x` below the Win32 layer.
+priv fn nt_path(root: str) -> str {
+    if root.starts_with(r"\\?\") { root.replace(r"\\?\", r"\??\") } else { "\\??\\$root" }
+}
+
+priv fn list_dir_windows(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kernel } {
+    let out = Listing { node: job.node, entries: [], names: std.bytes.Bytes.new(), dirs: [], complete: false }
+    let handle = open_file(job.parent, job.path, FILE_LIST_DIRECTORY | SYNCHRONIZE)
+    drop_job(job)
+    if handle == 0 { return out }
+    let layout = WITH_FILE_ID
+    let started = false
+    loop {
+        if Kernel.file_info(handle, layout.class, mut buf, LIST_BUFFER_BYTES.to_u32()) != 0 {
+            started = true
+            parse_entries(buf, layout, handle, mut out)
+            continue
+        }
+        let error = Kernel.last_error()
+        if !started && error != ERROR_NO_MORE_FILES && layout.file_id is .Some(_) {
+            layout = WITHOUT_FILE_ID
+            continue
+        }
+        out.complete = error == ERROR_NO_MORE_FILES
+        break
+    }
+    let _ = Kernel.close(handle)
+    out
+}
+
+/// Opens the NUL-terminated `path` inside `parent` and returns 0 when Windows refuses.
+priv fn open_file(parent: u64, path: [u16], access: u32) -> u64 needs { Kernel } {
+    let bytes = (path.len() - 1) * 2
+    // UNICODE_STRING { length, capacity, buffer }, then the OBJECT_ATTRIBUTES that points at it.
+    let name: [u64; 2] = [bytes | (bytes << 16), Kernel.address_utf16(path, path, 0).raw()]
+    let attributes: [u64; 6] = [48, parent, Kernel.address_words(name, name, 0).raw(), OBJ_CASE_INSENSITIVE, 0, 0]
+    let handle: u64 = 0
+    let status = IoStatus { status: 0, information: 0 }
+    if Kernel.open_relative(mut handle, access, attributes, mut status, SHARE_ALL, NT_SYNCHRONOUS | NT_FOR_BACKUP) < 0 { return 0 }
+    handle
+}
+
+/// Reads one buffer of chained directory records.
+priv fn parse_entries(buf: [u8], layout: RecordLayout, folder: u64, mut out: Listing) needs { Kernel } {
+    let at: u64 = 0
+    loop {
+        let next = std.bytes.load_u32_le(buf, at).to_u64()
+        let attributes = std.bytes.load_u32_le(buf, at + 56)
+        let name_from = at + layout.name
+        let name = buf[name_from..name_from + std.bytes.load_u32_le(buf, at + 60).to_u64()]
+        if !is_dot_entry(name) {
+            let is_dir = attributes & ATTRIBUTE_DIRECTORY != 0
+            let flags = attribute_flags(attributes)
+            if attributes & ATTRIBUTE_REPARSE_POINT != 0 && std.bytes.load_u32_le(buf, at + layout.reparse_tag) & REPARSE_NAME_SURROGATE != 0 {
+                flags = flags | FLAG_LINK
+            }
+            if is_dir && flags & FLAG_LINK == 0 {
+                let parent: u64 = 0
+                let _ = Kernel.duplicate(THIS_PROCESS, folder, THIS_PROCESS, mut parent, 0, 0, DUPLICATE_SAME_ACCESS)
+                out.dirs.push(DirJob { parent, path: utf16_nul(name), posix_path: std.bytes.Bytes.new(), dev: 0, node: out.entries.len().to_u32() })
+            }
+            let size = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 40) }
+            let allocated = if is_dir { 0 } else { std.bytes.load_u64_le(buf, at + 48) }
+            // NTFS reports a file stored inside its own file record as rounded up to 8 bytes.
+            if allocated % 1024 != 0 { allocated = 0 } else if size > 0 && allocated == 0 && flags & (FLAG_LINK | FLAG_OFFLINE) == 0 {
+                allocated = compressed_size(folder, name)
+            }
+            let name_off = out.names.len()
+            push_utf16(mut out.names, name)
+            out.entries.push(Entry {
+                size,
+                allocated,
+                id: match layout.file_id {
+                    .Some(id_at) => FileId { lo: std.bytes.load_u64_le(buf, at + id_at), hi: std.bytes.load_u64_le(buf, at + id_at + 8) }
+                    .None => NO_FILE_ID
+                },
+                modified: unix_seconds(std.bytes.load_u64_le(buf, at + 24)),
+                name_off: name_off.to_u32(),
+                name_len: (out.names.len() - name_off).to_u16(),
+                flags,
+            })
+        }
+        if next == 0 { return }
+        at += next
+    }
+}
+
+/// Files packed by `compact /exe` or CompactOS look empty in a listing, so this asks the file.
+priv fn compressed_size(folder: u64, name: [u8]) -> u64 needs { Kernel } {
+    let handle = open_file(folder, utf16_nul(name), FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    if handle == 0 { return 0 }
+    let info: Vec<u8> = Vec.zeroed_u8(16)
+    let known = Kernel.file_info(handle, FILE_COMPRESSION_INFO, mut info, 16) != 0
+    let _ = Kernel.close(handle)
+    if known { std.bytes.load_u64_le(info, 0) } else { 0 }
+}
+
+priv fn attribute_flags(attributes: u32) -> u16 {
+    let flags: u16 = 0
+    for pair in ATTRIBUTE_FLAGS {
+        if attributes & pair.0 != 0 { flags = flags | pair.1 }
+    }
+    flags
+}
+
+/// Converts 100 ns ticks since 1601 to seconds since 1970, clamped to what fits.
+priv fn unix_seconds(ticks: u64) -> u32 {
+    let seconds = ticks / 10_000_000
+    if seconds <= SECONDS_1601_TO_1970 { return 0 }
+    std.num.min(seconds - SECONDS_1601_TO_1970, 0xFFFF_FFFFu64).to_u32()
+}
+
+/// `name` is UTF-16 as Windows hands it out, two bytes per unit.
+priv fn is_dot_entry(name: [u8]) -> bool {
+    (name.len() == 2 && name[0] == '.') || (name.len() == 4 && name[0] == '.' && name[2] == '.' && name[1] == 0 && name[3] == 0)
+}
+
+priv fn utf16_nul(name: [u8]) -> Vec<u16> {
+    let units: Vec<u16> = Vec.with_capacity(name.len() / 2 + 1)
+    for i in 0..name.len() / 2 { units.push(std.bytes.load_u16_le(name, i * 2)) }
+    units.push(0)
+    units
+}
+
+/// NTFS allows unpaired surrogates in names, so they become U+FFFD instead of failing the scan.
+priv fn push_utf16(mut out: std.bytes.Bytes, name: [u8]) {
+    let i: u64 = 0
+    while i + 1 < name.len() {
+        let u = std.bytes.load_u16_le(name, i).to_u32()
+        i += 2
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+        } else if u < 0xD800 || u > 0xDFFF {
+            let _ = out.push_scalar(u)
+        } else {
+            let low = if u < 0xDC00 && i + 1 < name.len() { std.bytes.load_u16_le(name, i).to_u32() } else { 0 }
+            if low >= 0xDC00 && low <= 0xDFFF {
+                let _ = out.push_scalar(0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00))
+                i += 2
+            } else {
+                let _ = out.push_scalar(0xFFFD)
+            }
+        }
+    }
+}
+
+priv fn volume_of(root: str) -> Volume needs { Kernel } {
+    let volume = Volume { workers: SSD_WORKERS, used: 0, expected: 0, dense_ids: false, device: root.clone() }
+    if root.starts_with(r"\\?\UNC\") {
+        volume.workers = NETWORK_WORKERS
+        return volume
+    }
+    let records = ntfs_records(root)
+    volume.dense_ids = records > 0
+    let .Some(drive) = drive_of(root) else { return volume }
+    if has_seek_penalty(drive) { volume.workers = SEEKING_WORKERS }
+    if root.len() == VOLUME_ROOT_LEN {
+        volume.device = drive.clone()
+        volume.expected = records
+        volume.used = used_bytes(root)
+    }
+    volume
+}
+
+/// Length of `\\?\C:\`.
+priv const VOLUME_ROOT_LEN: u64 = 7
+
+/// `\\.\C:` for `\\?\C:\Users`.
+priv fn drive_of(root: str) -> Option<str> {
+    if root.len() < VOLUME_ROOT_LEN || !root.starts_with(r"\\?\") || root.byte(5) != ':' { return .None }
+    let letter = root[4..6]
+    .Some("\\\\.\\$letter")
+}
+
+/// How many file records an NTFS volume has, or 0 for other file systems.
+priv fn ntfs_records(folder: str) -> u64 needs { Kernel } {
+    let data: Vec<u8> = Vec.zeroed_u8(96)
+    if !control_path(folder, FSCTL_GET_NTFS_VOLUME_DATA, [], mut data) { return 0 }
+    let record_bytes = std.bytes.load_u32_le(data, 48).to_u64()
+    if record_bytes == 0 { 0 } else { std.num.min(std.bytes.load_u64_le(data, 56) / record_bytes, 0xFFFF_FFFFu64) }
+}
+
+priv fn has_seek_penalty(drive: str) -> bool needs { Kernel } {
+    let query: Vec<u8> = Vec.zeroed_u8(12)
+    query[0] = SEEK_PENALTY_PROPERTY
+    let answer: Vec<u8> = Vec.zeroed_u8(12)
+    control_path(drive, IOCTL_STORAGE_QUERY_PROPERTY, query, mut answer) && answer[8] != 0
+}
+
+/// Sends one query to a folder or drive, which needs no access rights to its contents.
+priv fn control_path(path: str, code: u32, input: [u8], mut output: Vec<u8>) -> bool needs { Kernel } {
+    let handle = Kernel.create_file(std.sys.utf8_to_utf16_nul(path), 0, SHARE_ALL, .None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if handle == std.u64.MAX { return false }
+    let written: u32 = 0
+    let size = output.len().to_u32()
+    let ok = Kernel.control(handle, code, input, input.len().to_u32(), mut output, size, mut written, 0) != 0
+    let _ = Kernel.close(handle)
+    ok
+}
+
+priv fn used_bytes(root: str) -> u64 needs { Kernel } {
+    let free_to_caller: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    if Kernel.disk_space(std.sys.utf8_to_utf16_nul(root), mut free_to_caller, mut total, mut free) == 0 { return 0 }
+    total - std.num.min(free, total)
+}

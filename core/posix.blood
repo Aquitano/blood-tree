@@ -1,0 +1,100 @@
+/// The parts of a listing that Linux and macOS share.
+namespace bloodtree
+
+priv const MODE_TYPE: u16 = 0xF000
+priv const MODE_DIR: u16 = 0x4000
+priv const MODE_FILE: u16 = 0x8000
+priv const MODE_SYMLINK: u16 = 0xA000
+priv const MODE_ANY_WRITE: u16 = 0x92
+
+/// Below `PATH_MAX` on both systems, which is 1024 on macOS and 4096 on Linux.
+priv const OPEN_PATH_BYTES: u64 = 1000
+
+/// The kernel answers mostly from memory, so a few threads are enough.
+priv const POSIX_WORKERS: u64 = 8
+
+priv fn posix_volume(root: str) -> Volume {
+    Volume { workers: POSIX_WORKERS, used: 0, expected: 0, dense_ids: false, device: root.clone() }
+}
+
+/// What the kernel reports about one entry.
+@derive(Copy)
+priv struct PosixStat {
+    mode: u16
+    links: u32
+    dev: u64
+    inode: u64
+    size: u64
+    allocated: u64
+    modified: i64
+    flags: u16
+    /// The entry belongs to another file system, so it is listed with no size and never entered.
+    elsewhere: bool
+}
+
+/// An entry whose name is known but whose details the kernel refused.
+priv fn undescribed_stat(is_dir: bool) -> PosixStat {
+    PosixStat {
+        mode: MODE_ANY_WRITE | (if is_dir { MODE_DIR } else { 0 }), links: 1, dev: 0, inode: 0, size: 0, allocated: 0,
+        modified: 0, flags: if is_dir { FLAG_UNREADABLE } else { 0 }, elsewhere: false,
+    }
+}
+
+/// Opens a folder by absolute path, in several steps when the path is longer than the kernel accepts.
+priv fn open_posix_dir(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let end = open_step_end(path, 0)
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path[..end])?
+    while end < path.len() {
+        let start = end + 1
+        end = open_step_end(path, start)
+        let next = try dir.open_dir_at_nofollow_bytes(path[start..end])
+        std.os.DirFd.close_quiet(move dir)
+        dir = (move next)?
+    }
+    dir
+}
+
+/// The end of the longest run of whole components from `start` that one call can open.
+priv fn open_step_end(path: [u8], start: u64) -> u64 {
+    if path.len() - start <= OPEN_PATH_BYTES { return path.len() }
+    let end = start + OPEN_PATH_BYTES
+    while path[end] != '/' { end -= 1 }
+    end
+}
+
+priv fn push_posix_entry(mut out: Listing, dir_path: [u8], dir_dev: u64, name: [u8], st: PosixStat) {
+    let kind = st.mode & MODE_TYPE
+    let is_dir = kind == MODE_DIR
+    let is_link = kind == MODE_SYMLINK || st.elsewhere
+    let has_size = !is_dir && !st.elsewhere
+    let flags = st.flags
+    if is_dir { flags = flags | FLAG_DIR }
+    if is_link { flags = flags | FLAG_LINK }
+    if name[0] == '.' { flags = flags | FLAG_HIDDEN }
+    if kind != MODE_SYMLINK && st.mode & MODE_ANY_WRITE == 0 { flags = flags | FLAG_READ_ONLY }
+    if kind == MODE_FILE && st.allocated < st.size && flags & (FLAG_COMPRESSED | FLAG_OFFLINE) == 0 { flags = flags | FLAG_SPARSE }
+    if is_dir && !is_link && flags & (FLAG_OFFLINE | FLAG_UNREADABLE) == 0 {
+        out.dirs.push(DirJob {
+            parent: 0, path: [], posix_path: posix_child_path(dir_path, name), dev: dir_dev, node: out.entries.len().to_u32(),
+        })
+    }
+    let name_off = out.names.len()
+    if std.bytes.is_valid_utf8(name) { out.names.push_bytes(name) } else { out.names.push_str(std.text.from_utf8_lossy(name)) }
+    out.entries.push(Entry {
+        size: if has_size { st.size } else { 0 },
+        allocated: if has_size { st.allocated } else { 0 },
+        id: if has_size && st.links > 1 { FileId { lo: st.inode, hi: st.dev } } else { NO_FILE_ID },
+        modified: std.num.clamp(st.modified, 0, 0xFFFF_FFFFi64).to_u32(),
+        name_off: name_off.to_u32(),
+        name_len: (out.names.len() - name_off).to_u16(),
+        flags,
+    })
+}
+
+priv fn posix_child_path(dir_path: [u8], name: [u8]) -> std.bytes.Bytes {
+    let path = std.bytes.Bytes.with_capacity(dir_path.len() + name.len() + 1)
+    path.push_bytes(dir_path)
+    if dir_path[dir_path.len() - 1] != '/' { path.push_byte('/') }
+    path.push_bytes(name)
+    path
+}

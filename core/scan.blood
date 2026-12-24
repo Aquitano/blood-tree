@@ -1,0 +1,356 @@
+/// Turns directory listings into one flat tree.
+///
+/// A folder's children are contiguous and always sit after the folder itself, so totals roll up in
+/// a single reverse pass and a reader never needs pointers.
+namespace bloodtree
+
+pub const FLAG_DIR: u16 = 1
+/// Junctions, symlinks and mount points, which are listed but never entered.
+pub const FLAG_LINK: u16 = 2
+/// Another name for a file that is already counted.
+pub const FLAG_HARD_LINK: u16 = 4
+/// The folder could not be listed completely.
+pub const FLAG_UNREADABLE: u16 = 8
+pub const FLAG_READ_ONLY: u16 = 16
+pub const FLAG_HIDDEN: u16 = 32
+pub const FLAG_SYSTEM: u16 = 64
+pub const FLAG_ARCHIVE: u16 = 128
+pub const FLAG_COMPRESSED: u16 = 256
+pub const FLAG_ENCRYPTED: u16 = 512
+pub const FLAG_SPARSE: u16 = 1024
+/// Contents live in the cloud and are fetched on demand.
+pub const FLAG_OFFLINE: u16 = 2048
+
+priv const NO_PARENT: u32 = 0xFFFF_FFFF
+/// How long one step works before it reports progress and lets the caller cancel.
+priv const STEP_NS: u64 = 60_000_000
+/// Waiting folders that make it worth bringing back workers that ran out of work.
+priv const WORTH_REJOINING: u64 = 4
+priv const AVERAGE_NAME_BYTES: u64 = 24
+/// Node ids and name offsets are 32 bits wide.
+priv const MAX_NAME_BYTES: u64 = 0xFFFF_FFFF
+
+/// Mirrored by `Node` in `engine/src/scan.rs`.
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    pub size: u64
+    pub allocated: u64
+    pub parent: u32
+    pub first_child: u32
+    pub child_count: u32
+    pub name_off: u32
+    pub files: u32
+    pub dirs: u32
+    /// Seconds since 1970, or 0 when unknown.
+    pub modified: u32
+    pub name_len: u16
+    pub flags: u16
+}
+
+/// Mirrored by `Progress` in `engine/src/scan.rs`.
+@repr(C)
+@derive(Copy)
+pub struct Progress {
+    pub files: u64
+    pub dirs: u64
+    pub allocated: u64
+    /// What `allocated` should end up near, or 0 when unknown.
+    pub total: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct FileId { lo: u64, hi: u64 }
+
+/// For folders and for files that cannot have a second name.
+priv const NO_FILE_ID: FileId = FileId { lo: 0, hi: 0 }
+
+@derive(Copy)
+priv struct Entry {
+    size: u64
+    allocated: u64
+    id: FileId
+    modified: u32
+    name_off: u32
+    name_len: u16
+    flags: u16
+}
+
+/// One listed folder. In `dirs`, `node` is an index into `entries` until `merge` places it.
+priv struct Listing {
+    node: u32
+    entries: Vec<Entry>
+    names: std.bytes.Bytes
+    dirs: Vec<DirJob>
+    complete: bool
+}
+
+/// A folder waiting to be listed.
+priv struct DirJob {
+    /// On Windows a handle to the folder that holds this one, which the job owns, or 0 when `path` is absolute.
+    parent: u64
+    /// NUL-terminated UTF-16 on Windows, empty elsewhere.
+    path: Vec<u16>
+    /// The absolute path in raw bytes on Linux and macOS, empty on Windows.
+    posix_path: std.bytes.Bytes
+    /// The device a POSIX scan stays on, or 0 for the root folder, which looks it up.
+    dev: u64
+    node: u32
+}
+
+/// What a scan can learn about the volume before it starts.
+priv struct Volume {
+    workers: u64
+    /// Bytes in use when the root is a whole volume, otherwise 0.
+    used: u64
+    /// Files and folders to make room for.
+    expected: u64
+    /// File ids are small numbers, unique in their low 48 bits.
+    dense_ids: bool
+    /// What to read raw: the volume behind the root, or the root itself.
+    device: str
+}
+
+/// The files met so far. Dense ids need one bit each.
+priv struct Seen { dense: bool, bits: Vec<u64>, ids: Set<FileId> }
+
+/// A folder that is listed but not entered. `node` is the deepest folder on its path found so far.
+priv struct Exclude { parts: Vec<str>, matched: u64, node: u32 }
+
+/// The state the workers share.
+priv struct Walk {
+    nodes: Vec<Node>
+    names: std.bytes.Bytes
+    pending: Vec<DirJob>
+    seen: Seen
+    exclude: Vec<Exclude>
+    progress: Progress
+    deadline: u64
+    idle: u64
+    from_mft: bool
+}
+
+pub struct Scan {
+    priv walk: Walk
+    priv workers: u64
+    /// The Master File Table, while that is where the tree comes from.
+    priv mft: Option<Mft>
+}
+
+/// `root` is an absolute path, in `\\?\` form on Windows. `threads` 0 picks a number that suits the
+/// disk. `raw` allows reading a file system's own tables, and then `root` may also be a volume image.
+pub fn Scan.new(root: str, threads: u64, raw: bool) -> Scan needs { Kernel } {
+    let volume = posix_volume(root)
+    let mft: Option<Mft> = .None
+    if std.os.target() is .Windows {
+        volume = volume_of(root)
+        if raw { mft = open_mft(volume.device) }
+    }
+    let walk = empty_walk()
+    walk.nodes.push(root_node())
+    walk.pending.push(root_job(root))
+    walk.seen.dense = volume.dense_ids
+    walk.progress.total = volume.used
+    if mft is .None {
+        walk.nodes.reserve(volume.expected)
+        walk.names.reserve(volume.expected * AVERAGE_NAME_BYTES)
+    }
+    Scan { walk: move walk, workers: if threads == 0 { volume.workers } else { threads }, mft: move mft }
+}
+
+/// `path` is relative to the root, spelled as on disk, with `/` between folders.
+pub fn Scan.exclude(mut s: Scan, path: str) {
+    s.walk.exclude.push(Exclude { parts: path.split("/"), matched: 0, node: 0 })
+}
+
+/// Works for a short while. Returns `false` once the tree is complete.
+pub fn Scan.step(mut s: Scan) -> bool needs { std.tasks.Tasks, Kernel, std.os.Libc, DarwinBulk } {
+    let deadline = std.perf.now_ns() + STEP_NS
+    if std.os.target() is .Windows {
+        if s.mft is .Some(_) { return step_mft(mut s, deadline) }
+    }
+    s.walk.deadline = deadline
+    while s.walk.pending.len() > 0 {
+        if std.perf.now_ns() >= deadline { return true }
+        s.walk.idle = 0
+        let walk = std.sync.Mutex.new(std.mem.replace(mut s.walk, empty_walk()))
+        std.tasks.parallel_for(s.workers, { _ => list_folders(walk) })
+        s.walk = std.sync.Mutex.into_inner(move walk)
+    }
+    roll_up(mut s.walk.nodes)
+    false
+}
+
+/// Reads more of the Master File Table. Returns `false` once the tree is complete.
+priv fn step_mft(mut s: Scan, deadline: u64) -> bool needs { std.tasks.Tasks, Kernel } {
+    let .Some(mft) = std.mem.replace(mut s.mft, .None) else { return true }
+    let more = read_mft(mut mft, s.workers, deadline, mut s.walk.progress)
+    if more {
+        s.mft = .Some(move mft)
+        return true
+    }
+    if !mft.failed && finish_mft(mut s.walk, move mft) { return false }
+    // Whatever was wrong with the table, listing folders still works.
+    s.walk.progress = Progress { files: 0, dirs: 0, allocated: 0, total: s.walk.progress.total }
+    return true
+}
+
+priv fn finish_mft(mut w: Walk, move mft: Mft) -> bool {
+    let exclude = w.exclude.clone()
+    let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return false }
+    w.nodes = move tree.nodes
+    w.names = move tree.names
+    roll_up(mut w.nodes)
+    let root = w.nodes[0]
+    w.progress = Progress { files: root.files.to_u64(), dirs: root.dirs.to_u64() + 1, allocated: root.allocated, total: w.progress.total }
+    w.from_mft = true
+    true
+}
+
+/// Releases what the folders still waiting hold on to.
+pub fn Scan.close(move s: Scan) needs { Kernel } {
+    if std.os.target() is .Windows {
+        for job in s.walk.pending { drop_job(job) }
+    }
+}
+
+priv fn empty_walk() -> Walk {
+    Walk {
+        nodes: [], names: std.bytes.Bytes.new(), pending: [], seen: Seen { dense: false, bits: [], ids: Set.new() },
+        exclude: [], progress: Progress { files: 0, dirs: 0, allocated: 0, total: 0 }, deadline: 0, idle: 0, from_mft: false,
+    }
+}
+
+priv fn root_node() -> Node {
+    Node {
+        size: 0, allocated: 0, parent: NO_PARENT, first_child: 0, child_count: 0,
+        name_off: 0, files: 0, dirs: 0, modified: 0, name_len: 0, flags: FLAG_DIR,
+    }
+}
+
+priv fn root_job(root: str) -> DirJob {
+    let job = DirJob { parent: 0, path: [], posix_path: std.bytes.Bytes.new(), dev: 0, node: 0 }
+    if std.os.target() is .Windows { job.path = std.sys.utf8_to_utf16_nul(nt_path(root)) } else { job.posix_path.push_str(root) }
+    job
+}
+
+/// `buf` is only used on Windows.
+priv fn list_dir(job: DirJob, mut buf: Vec<u8>) -> Listing needs { Kernel, std.os.Libc, DarwinBulk } {
+    match std.os.target() {
+        .Windows => list_dir_windows(job, mut buf)
+        .MacOs => list_dir_macos(job)
+        _ => list_dir_linux(job)
+    }
+}
+
+priv fn list_folders(walk: std.sync.Mutex<Walk>) needs { Kernel, std.os.Libc, DarwinBulk } {
+    let buf: Vec<u8> = Vec.zeroed_u8(LIST_BUFFER_BYTES)
+    while walk.with({ mut w => next_job(mut w) }) is .Some(job) {
+        let listing = list_dir(job, mut buf)
+        walk.with { mut w => merge(mut w, mut listing) }
+    }
+}
+
+/// `None` sends the worker home: time is up, nothing is waiting, or idle workers should come back.
+priv fn next_job(mut w: Walk) -> Option<DirJob> {
+    let rejoin = w.idle > 0 && w.pending.len() >= WORTH_REJOINING
+    if !rejoin && std.perf.now_ns() < w.deadline {
+        if (try w.pending.pop()).ok() is .Some(job) { return .Some(move job) }
+    }
+    w.idle += 1
+    .None
+}
+
+priv fn merge(mut w: Walk, mut listing: Listing) {
+    let at = listing.node.to_u64()
+    if !listing.complete || w.names.len() + listing.names.len() > MAX_NAME_BYTES {
+        w.nodes[at].flags = w.nodes[at].flags | FLAG_UNREADABLE
+    }
+    let base = w.nodes.len().to_u32()
+    let name_base = w.names.len().to_u32()
+    w.nodes[at].first_child = base
+    w.nodes[at].child_count = listing.entries.len().to_u32()
+    for e in listing.entries {
+        let flags = e.flags
+        let is_file = flags & FLAG_DIR == 0
+        if is_file {
+            if e.id != NO_FILE_ID && !first_name(mut w.seen, e.id) { flags = flags | FLAG_HARD_LINK }
+            w.progress.files += 1
+            if flags & FLAG_HARD_LINK == 0 { w.progress.allocated += e.allocated }
+        }
+        w.nodes.push(Node {
+            size: e.size,
+            allocated: e.allocated,
+            parent: listing.node,
+            first_child: 0,
+            child_count: 0,
+            name_off: name_base + e.name_off,
+            files: if is_file { 1 } else { 0 },
+            dirs: 0,
+            modified: e.modified,
+            name_len: e.name_len,
+            flags,
+        })
+    }
+    w.progress.dirs += 1
+    w.names.push_bytes(listing.names)
+    for job in mut listing.dirs { job.node += base }
+    if w.exclude.len() > 0 { skip_excluded(mut w, mut listing, base) }
+    w.pending.append_move(std.mem.replace(mut listing.dirs, []))
+}
+
+/// Takes the folders the caller excluded out of `listing.dirs`.
+priv fn skip_excluded(mut w: Walk, mut listing: Listing, base: u32) {
+    for i in 0..listing.entries.len() {
+        let e = listing.entries[i]
+        if e.flags & FLAG_DIR == 0 { continue }
+        let from = e.name_off.to_u64()
+        let node = base + i.to_u32()
+        if is_excluded(mut w.exclude, listing.node, node, listing.names.view_range(from, from + e.name_len.to_u64())) {
+            listing.dirs.retain { job => job.node != node }
+        }
+    }
+}
+
+/// Follows the excluded paths one folder down and reports whether `node` ends one of them.
+priv fn is_excluded(mut exclude: Vec<Exclude>, parent: u32, node: u32, name: [u8]) -> bool {
+    let found = false
+    for x in mut exclude {
+        if x.node != parent || x.matched == x.parts.len() { continue }
+        let wanted: [u8] = x.parts[x.matched]
+        if !name.eq(wanted) { continue }
+        x.node = node
+        x.matched += 1
+        found = found || x.matched == x.parts.len()
+    }
+    found
+}
+
+/// Reports whether `id` is new, so that a file with several names counts once.
+priv fn first_name(mut seen: Seen, id: FileId) -> bool {
+    if !seen.dense { return seen.ids.insert(id) }
+    let number = id.lo & 0xFFFF_FFFF_FFFF
+    let word = number / 64
+    let bit = 1u64 << (number % 64)
+    if seen.bits.len() <= word { seen.bits.append_move(Vec.filled(word + 1 - seen.bits.len(), 0)) }
+    let known = seen.bits[word]
+    seen.bits[word] = known | bit
+    known & bit == 0
+}
+
+/// Wraps on overflow, which only the made-up sizes of a corrupt volume can reach.
+@overflow(wrap)
+priv fn roll_up(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        let n = nodes[i]
+        let up = n.parent.to_u64()
+        nodes[up].files += n.files
+        nodes[up].dirs += n.dirs + (if n.flags & FLAG_DIR != 0 { 1 } else { 0 })
+        if n.flags & FLAG_HARD_LINK == 0 {
+            nodes[up].size += n.size
+            nodes[up].allocated += n.allocated
+        }
+    }
+}
