@@ -119,7 +119,7 @@ pub fn folders(s: &State, k: &Kit) -> El {
     )
     .name("Folders")
     .style(theme::table(k))
-    .column(TableColumn::new("name", "Name").flex(1.0).min(180.0).sortable())
+    .column(TableColumn::new("name", "Name").flex(1.0).min(130.0).sortable())
     .column(TableColumn::new("share", "% of parent").width(92.0).resizable(false))
     .column(number("Size", "allocated", 82.0).sortable())
     .column(number("Files", "files", 76.0).sortable())
@@ -192,8 +192,8 @@ pub fn files(s: &State, k: &Kit) -> El {
     )
     .name("Files")
     .style(theme::table(k))
-    .column(TableColumn::new("name", "Name").flex(1.0).min(150.0).sortable())
-    .column(TableColumn::new("folder", "Folder").flex(1.0).min(125.0).sortable())
+    .column(TableColumn::new("name", "Name").flex(1.0).min(110.0).sortable())
+    .column(TableColumn::new("folder", "Folder").flex(1.0).min(105.0).sortable())
     .column(number("Size", "allocated", 82.0).sortable())
     .column(number("Modified", "modified", DATE_WIDTH).sortable())
     .cell(move |s: &State, i, column| {
@@ -241,7 +241,7 @@ pub fn types(s: &State, k: &Kit) -> El {
     )
     .name("File types")
     .style(theme::table(k))
-    .column(TableColumn::new("type", "Type").flex(1.0).min(110.0))
+    .column(TableColumn::new("type", "Type").flex(1.0).min(100.0))
     .column(TableColumn::new("kind", "Kind").width(100.0))
     .column(TableColumn::new("share", "% of total").width(92.0).resizable(false))
     .column(number("Size", "allocated", 82.0))
@@ -299,10 +299,10 @@ fn group_of(key: &str) -> Option<usize> {
 
 pub fn duplicates(s: &State, k: &Kit) -> El {
     let by = [MatchBy::NameAndSize, MatchBy::Content];
-    let picker = SegmentedControl::new(&["Same name and size", "Same contents"], by.iter().position(|b| *b == s.match_by))
+    let picker = SegmentedControl::new(&["Name and size", "Contents"], by.iter().position(|b| *b == s.match_by))
         .label("Compare files by")
         .help(1, "Reads the files to be certain. Slower, but it never confuses two different files.")
-        .segment_size(166.0, 22.0)
+        .segment_size(112.0, 22.0)
         .on_pick(move |s: &mut State, i, _| s.set_match_by(by[i]))
         .build(k);
     let Some(groups) = &s.duplicates.groups else {
@@ -316,7 +316,7 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
         .gap(10.0)
         .items_center()
         .child(picker)
-        .child(text(format!("{} wasted by extra copies", bytes(wasted))).font(theme::numbers(k.ty.small)).color(k.c.text_muted).truncate());
+        .child(text(format!("{} in extra copies", bytes(wasted))).font(theme::numbers(k.ty.small)).color(k.c.text_muted).truncate());
     if groups.is_empty() {
         return with_note(note, message("No duplicates over 1 MB".into(), "Smaller files are skipped.", k), k);
     }
@@ -329,7 +329,7 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
     )
     .name("Duplicates")
     .style(theme::table(k))
-    .column(TableColumn::new("name", "Name").flex(1.0).min(180.0))
+    .column(TableColumn::new("name", "Name").flex(1.0).min(100.0))
     .column(number("Copies", "copies", 60.0))
     .column(number("Size", "each", 78.0))
     .column(number("Wasted", "extra", 78.0))
@@ -381,7 +381,7 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
     )
     .name("Clean up")
     .style(style)
-    .column(TableColumn::new("name", "What").flex(1.0).min(220.0))
+    .column(TableColumn::new("name", "What").flex(1.0).min(130.0))
     .column(TableColumn::new("safety", "If removed").width(104.0))
     .column(number("Size", "allocated", 82.0))
     .cell(move |s: &State, i, column| {
@@ -451,7 +451,7 @@ pub fn changes(s: &State, k: &Kit) -> El {
     )
     .name("Changes")
     .style(style)
-    .column(TableColumn::new("name", "Name").flex(1.0).min(180.0))
+    .column(TableColumn::new("name", "Name").flex(1.0).min(130.0))
     .column(TableColumn::new("kind", "What").width(74.0))
     .column(number("Before", "before", 80.0))
     .column(number("Now", "after", 80.0))

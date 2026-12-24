@@ -21,7 +21,7 @@ use blood_tree_engine::report::Report;
 use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
 
 use settings::Settings;
-use state::{CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON, State, Tab};
+use state::{CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON, REMEMBER_BOX, State, Tab};
 
 const SANS: &str = if cfg!(windows) { "Segoe UI Variable Text, Segoe UI" } else { "system-ui, Inter" };
 
@@ -44,6 +44,7 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         match event.key {
             Key::Enter if tx.focused() == Some(FAST_BUTTON) => s.scan_fast(),
             Key::Enter if tx.focused() == Some(NORMAL_BUTTON) => s.scan_normally(),
+            Key::Enter if tx.focused() == Some(REMEMBER_BOX) => s.toggle_remembered(),
             Key::Enter | Key::Escape => s.choosing = None,
             _ => return false,
         }

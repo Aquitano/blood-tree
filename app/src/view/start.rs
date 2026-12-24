@@ -55,10 +55,11 @@ pub fn view(s: &State, k: &Kit) -> El {
     col()
         .key("start-page")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
         .scroll(ScrollSpec::default())
+        .child(col().w_full().shrink_by(0.0).pt(48.0).pb(20.0).items_center().child(page))
         .scroll_bar_styled(theme::scroll_bar(k))
-        .child(col().w_full().shrink_by(0.0).pt(64.0).pb(24.0).items_center().child(page))
 }
 
 fn places() -> Vec<(&'static str, PathBuf)> {

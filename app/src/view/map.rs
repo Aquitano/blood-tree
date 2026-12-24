@@ -150,12 +150,13 @@ pub fn map(s: &State, k: &Kit) -> El {
 
     // At its own size, so that labels and picture agree while a resized map is still being drawn.
     map = map.child(el().absolute(0.0, 0.0).size(drawn.size.0, drawn.size.1).pixels(&drawn.pixels));
-    if let Some(([x, y, w, h], free)) = drawn.free {
-        if w >= 56.0 && h >= 34.0 {
-            let label = |line: String| text(line).font(theme::numbers(k.ty.small)).color(k.c.text_muted);
-            let space = col().absolute(x, y).size(w, h).center();
-            map = map.child(if w >= 100.0 { space.child(label(format!("{} free", bytes(free)))) } else { space.child(label(bytes(free))).child(label("free".to_owned())) });
-        }
+    if let Some(([x, y, w, h], free)) = drawn.free
+        && w >= 56.0
+        && h >= 34.0
+    {
+        let label = |line: String| text(line).font(theme::numbers(k.ty.small)).color(k.c.text_muted);
+        let space = col().absolute(x, y).size(w, h).center();
+        map = map.child(if w >= 100.0 { space.child(label(format!("{} free", bytes(free)))) } else { space.child(label(bytes(free))).child(label("free".to_owned())) });
     }
     // A small file can fit in the file table, where it takes no space of its own.
     if drawn.size.0 > 0.0 && drawn.tiles.is_empty() && drawn.titled.is_empty() {

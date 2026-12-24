@@ -490,6 +490,12 @@ impl State {
         self.focus = Some(if is_declined { NORMAL_BUTTON } else { FAST_BUTTON });
     }
 
+    pub fn toggle_remembered(&mut self) {
+        if let Some(choice) = &mut self.choosing {
+            choice.is_remembered = !choice.is_remembered;
+        }
+    }
+
     pub fn scan_fast(&mut self) {
         let Some(choice) = self.choosing.take() else { return };
         if choice.is_remembered {
@@ -773,10 +779,16 @@ impl State {
     /// Sets the width of the window and the part of it that the lists take.
     pub fn set_widths(&mut self, width: f32, divider: f32) {
         (self.width, self.settings.divider) = (width, divider);
-        // The other columns need this much, and a date cut in half says nothing.
-        let has_room = |others: f32| width * divider >= others + 88.0;
-        self.folders.set_column_hidden("modified", !has_room(430.0));
-        self.files.set_column_hidden("modified", !has_room(382.0));
+        // A number cut in half says nothing, so a column goes when the list is narrower than this.
+        let list = width * divider;
+        let hide = |table: &mut TableState, column: &str, needs: f32| table.set_column_hidden(column, list < needs);
+        hide(&mut self.folders, "modified", 518.0);
+        hide(&mut self.folders, "files", 400.0);
+        hide(&mut self.files, "modified", 470.0);
+        hide(&mut self.types, "kind", 470.0);
+        hide(&mut self.types, "files", 370.0);
+        hide(&mut self.changes, "before", 505.0);
+        hide(&mut self.changes, "after", 425.0);
     }
 
     /// Takes a click on a column header of the open list.
@@ -1497,6 +1509,9 @@ impl State {
 /// The keys of the buttons that start the fast and the normal scan.
 pub const FAST_BUTTON: &str = "scan-fast";
 pub const NORMAL_BUTTON: &str = "scan-normal";
+
+/// The key of the box that remembers which of them was pressed.
+pub const REMEMBER_BOX: &str = "remember";
 
 /// The key of the button that deletes.
 pub const CONFIRM_BUTTON: &str = "confirm-remove";

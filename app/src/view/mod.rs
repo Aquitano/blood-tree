@@ -13,7 +13,7 @@ use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, Menu, TextInput};
 
 use crate::format::{bytes, counted};
 use crate::settings::{DIVIDER_RANGE, FastScan, Theme};
-use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, NORMAL_BUTTON, State, Tab};
+use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, NORMAL_BUTTON, REMEMBER_BOX, State, Tab};
 use crate::{icons, theme};
 
 const TOP_BAR: f32 = 44.0;
@@ -490,9 +490,9 @@ fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(
             Checkbox::new(choice.is_remembered)
                 .label("Remember my choice")
-                .on_toggle(|s: &mut State| s.choosing.iter_mut().for_each(|choice| choice.is_remembered = !choice.is_remembered))
+                .on_toggle(State::toggle_remembered)
                 .build(k)
-                .key("remember"),
+                .key(REMEMBER_BOX),
         )
         .child(
             row()
