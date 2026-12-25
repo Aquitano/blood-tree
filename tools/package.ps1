@@ -9,7 +9,7 @@ cargo build --release --locked
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $runtime = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" |
-    Sort-Object { [version]$_.VersionInfo.FileVersion } | Select-Object -Last 1
+    Sort-Object { $_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
 if (-not $runtime) { throw 'Install the MSVC toolchain: vcruntime140.dll is missing.' }
 
 $folder = "$env:CARGO_TARGET_DIR\blood-tree"
