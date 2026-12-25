@@ -471,7 +471,7 @@ mod tests {
             kind: VolumeKind::Fixed,
             is_faster_as_admin,
         };
-        let mut state = State::new();
+        let mut state = State::new_unelevated_for_test();
         state.volumes = vec![volume(true)];
         state.scan_picked(root.clone());
         assert!(state.choosing.is_some() && state.job.is_none());

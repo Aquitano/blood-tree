@@ -276,6 +276,8 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
+    // Managed Windows runners may deny shell access to the recycle bin. Run it manually there.
+    #[cfg_attr(windows, ignore = "requires an interactive Windows recycle bin")]
     fn trashed_items_can_be_restored() {
         let dir = tempfile::Builder::new().prefix("blood-tree-trash-test-").tempdir().unwrap();
         // The bin lists original folders without the short names and links a temp path can hold.

@@ -15,7 +15,11 @@ if (-not $runtime) { throw 'Install the MSVC toolchain: vcruntime140.dll is miss
 $folder = "$env:CARGO_TARGET_DIR\blood-tree"
 New-Item -ItemType Directory -Force $folder | Out-Null
 Copy-Item "$env:CARGO_TARGET_DIR\release\blood-tree.exe", "$env:CARGO_TARGET_DIR\release\bt.exe", "$env:CARGO_TARGET_DIR\release\bloodtree.dll", $runtime $folder
-foreach ($file in Get-ChildItem $folder) {
+Copy-Item README.md, LICENSE $folder
+New-Item -ItemType Directory -Force "$folder\assets" | Out-Null
+Copy-Item assets\tree.png, assets\readme-screenshot.png "$folder\assets"
+Copy-Item cli\README.md "$folder\bt-README.md"
+foreach ($file in Get-ChildItem $folder | Where-Object Extension -in '.exe', '.dll') {
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($file.FullName)).Replace("`0", '')
     if ($text.Contains($env:USERNAME)) { throw "$($file.Name) contains the user name." }
 }

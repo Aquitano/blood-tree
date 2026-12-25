@@ -349,6 +349,13 @@ impl State {
         State::with_settings(Settings::default(), None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_unelevated_for_test() -> State {
+        let mut state = State::new();
+        state.elevated = false;
+        state
+    }
+
     /// Starts as `settings` say, and keeps `file` up to date with what the user changes.
     pub fn with_settings(settings: Settings, file: Option<PathBuf>) -> State {
         let sorted_table = |key: &str, sort: Sort| {

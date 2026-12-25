@@ -1,116 +1,100 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/tree.png" alt="A red tree" width="160">
+</p>
 
-# blood-tree
+<h1 align="center">blood-tree</h1>
 
-Shows which files and folders use the space on a disk. There is a window (`blood-tree`) and a command line (`bt`).
+<p align="center">See which files and folders use your disk.</p>
 
-| System | State |
-| --- | --- |
-| Windows | the window and `bt` are tested |
-| Linux | tested on Ubuntu 24.04 in a container: `bt`, and the window on X11 and Wayland with software drawing. Not tried on a real desktop or graphics card |
-| macOS | the code is written, but has never been run |
+<p align="center">
+  <a href="https://github.com/Aquitano/blood-tree/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aquitano/blood-tree/ci.yml?style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/Aquitano/blood-tree/releases/latest"><img src="https://img.shields.io/github/v/release/Aquitano/blood-tree?style=flat-square" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Aquitano/blood-tree?style=flat-square" alt="Apache-2.0 license"></a>
+</p>
 
-- `core/` is the scanner, written in [Blood](https://blood-lang.org).
-- `engine/` is a Rust library around it: search, duplicates, clean-up suggestions, WizTree CSV files, snapshots and file actions.
-- `app/` is the window, drawn with [Rune](https://github.com/anomalyco/rune).
-- `cli/` is `bt`. [cli/README.md](cli/README.md) lists the commands, the search terms and the JSON output.
+---
 
-Scanning only reads. The window can move items to the recycle bin after asking, and `bt` never changes the files it looks at.
+`blood-tree` finds the files and folders using the most space on a drive. The
+window is for exploring a scan. `bt` gives agents, scripts and people the same
+information from a terminal.
 
-## Run it
+<p align="center">
+  <img src="assets/readme-screenshot.png" alt="blood-tree showing a folder list beside a treemap" width="100%">
+</p>
 
-You need [mise](https://mise.jdx.dev) and Rust. On Windows you also need the MSVC toolchain and LLVM (`clang` and `lld-link`).
+## Get started
 
-```
+You need [mise](https://mise.jdx.dev) and Rust. On Windows, install the MSVC
+toolchain and LLVM (`clang` and `lld-link`) too.
+
+```sh
 mise trust
-mise install     # fetches the pinned Blood compiler
-mise run run     # the first build compiles Rune and takes several minutes
-mise run bt C:\Users
+mise install
+mise run run                 # open the window
+mise run bt C:\Users         # use the CLI
 mise run test
 ```
 
-On Ubuntu 24.04, `bt` needs the first line to build. The window needs the second line to run, but not to build:
+The first window build takes a few minutes because it compiles Rune. On Ubuntu,
+install the native libraries first.
 
-```
+```sh
 sudo apt install git build-essential clang lld
-sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libvulkan1 mesa-vulkan-drivers xdg-desktop-portal
+sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
+  libvulkan1 mesa-vulkan-drivers xdg-desktop-portal
 ```
 
-The dialogs for choosing a folder and saving a file come from the desktop through `xdg-desktop-portal`, which also needs the backend for your desktop, for example `xdg-desktop-portal-gnome`.
+The desktop file dialogs also need an `xdg-desktop-portal` backend for your
+desktop environment.
 
-## Use the window
+## Two interfaces
 
-The lists work like Explorer. The map and the status line show what is selected in the open list, and every action takes the whole selection.
+### GUI for humans
 
-| Input | In a list | In the map |
-| --- | --- | --- |
-| Click | selects | selects, and shows the item in the list |
-| Ctrl+click | adds or removes one | adds or removes one |
-| Shift+click, Shift+arrows | selects a range | Shift+click works like Ctrl+click |
-| Double-click | opens the file or folder | shows only that folder, and never opens anything |
-| Right-click | menu for the selection | menu for the selection |
+The window combines a file list with a treemap. Click or use the keyboard to
+select items, double-click to open a folder, and press Delete to move selected
+items to the recycle bin after confirmation. Scanning itself only reads.
 
-| Key | What it does |
-| --- | --- |
-| Enter | opens what is selected |
-| Delete | asks, then moves what is selected to the recycle bin |
-| Ctrl+C, Ctrl+E, Alt+Enter | copies the paths, shows the items in Explorer or the file manager, shows the properties (not on Linux) |
-| Ctrl+A | selects the contents of the current folder, or all listed files |
-| Left, Right | closes and opens a folder in the list |
-| Letters | jump to a name |
-| Backspace or `-` | goes one folder up in the map |
-| `+` | shows only the selected folder in the map |
-| Alt+Left, Alt+Right, mouse back and forward | go through the folders the map has shown |
-| Ctrl+F, Esc | goes to the search, clears it |
-| Ctrl+1 to Ctrl+5, F5 | open a tab, scan again |
-| F1 | lists the keys in the window |
+### CLI for agents and humans
 
-The menu above the map changes what the colours mean, and can show the free space of a whole drive beside its files.
+`bt` prints useful text by default and structured JSON with `--json`.
 
-Only an administrator may read the file table of most NTFS drives, so the window offers to restart as administrator for a fast scan. From such a window, files, folders and terminals open through the desktop and get the user's normal rights. Windows does not let you drop a folder from Explorer onto it.
-
-## Settings
-
-The "..." menu holds the theme and whether to scan drives as administrator. The window also remembers its place, the divider, the colours and the sort order. All of it is in `blood-tree/settings.json` in the system's folder for settings, which is `%APPDATA%` on Windows. Delete the file to start over.
-
-## How the scan works
-
-Rust calls `bt_step` in a loop. Each call works for a short while on Blood's thread pool and returns the running totals, so cancelling means not calling again. When the tree is complete, `bt_view` lends Rust the memory it is in, without a copy.
-
-A folder's children sit next to each other and always after the folder, so folder totals need one pass from back to front. Files with several hard links count once. Junctions and symlinks are listed but not followed.
-
-Windows notes for every folder when it was last read, and writes that to the disk. A scan of a full drive caused gigabytes of such writes, so the scanner turns the note off for each folder it opens. That needs the right to change the folder, so folders of the system still get it.
-
-| System | How folders are read |
-| --- | --- |
-| Windows, whole NTFS drive that may be read directly (some external drives, others as administrator) | the Master File Table |
-| Windows, everything else | one kernel call per block of names, relative to the open parent folder |
-| Linux | `getdents64` and `statx` |
-| macOS | `getattrlistbulk`, or `fstatat` where the volume does not support it |
-
-`Node`, `Progress` and `View` have the same memory layout in `core/` and in `engine/src/scan.rs`. Change them together.
-
-## Check the window without opening it
-
-```powershell
-$env:BLOOD_TREE_SCENE_ROOT = "C:\Program Files"
-cargo run --release -p blood-tree -- --snap out.png --scene folders --settle
+```sh
+bt top C:\Users --limit 10
+bt find "kind:video larger:1g" C:\Users --json
+bt snapshot C:\ -o c.btsnap
+bt clean --from c.btsnap --json
 ```
 
-The scenes are `speed`, `declined`, `folders`, `files`, `types`, `duplicates`, `cleanup` and `changes`. The last one compares with the saved scan in `BLOOD_TREE_SCENE_SAVED`. `--script` replays input, and Rune's README lists every flag. With any of these flags the window leaves your settings alone. `BLOOD_TREE_SETTINGS` names another settings file.
+It also supports folder trees, file types, duplicates, clean-up suggestions,
+snapshots, CSV import and export, and drive volumes. The complete command and
+JSON reference is in [cli/README.md](cli/README.md).
 
-To time each frame of a real window, build with `--features profile` and set `RUNE_FRAME_LOG=frames.jsonl`.
+## How it works
 
-## Before a release
+- `core/` scans the filesystem in [Blood](https://blood-lang.org).
+- `engine/` builds reports for the app and CLI, including search, duplicates,
+  snapshots, exports and file actions.
+- `app/` is the Rune window.
+- `cli/` contains `bt`.
 
-Run `cargo test --release -p blood-tree-engine -- --ignored` as administrator. It checks that a program opened from an elevated process starts without administrator rights.
+Folders your account cannot open are marked as inaccessible. Junctions and
+symlinks are listed without being followed. On Windows, a full NTFS scan can
+restart as administrator when that makes the scan faster.
 
-Run `tools/measure-scan.ps1` in PowerShell 7, once in a normal terminal and once as administrator. It times a scan of `C:` and fails when other programs had to wait more than 250 ms for a small write. Tests cannot find that: they scan small folders, and an external drive that nothing writes to hides it.
+## Releases
 
-Then `tools/package.ps1` builds `target\blood-tree-windows-x64.zip`, with everything the programs need.
+CI checks the Blood scanner, Rust tests, release builds and a smoke scan on
+Windows, Ubuntu and Apple silicon macOS. Push a tag such as `v0.1.0` to build
+archives for all three platforms and attach them to a GitHub release.
 
-## Limits
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
-- Folders your account cannot open are marked "no access", and their contents are missing from the totals.
-- On macOS, Blood supports Apple silicon only.
-- Blood and Rune are both pre-release, so `mise.toml` and `app/Cargo.toml` pin exact versions.
+The release workflow is tag-driven and does not publish a package to a registry.
+
+## License
+
+Licensed under [Apache-2.0](LICENSE).
