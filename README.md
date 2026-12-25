@@ -87,9 +87,10 @@ restart as administrator when that makes the scan faster.
 CI checks the Blood scanner, Rust tests, release builds and a smoke scan on
 Windows, Ubuntu and Apple silicon macOS. Push a tag such as `v0.1.0` to build
 archives for all three platforms and attach them to a GitHub release.
+Each archive includes a matching `.sha256` file.
 
 ```sh
-git tag v0.1.0
+git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin v0.1.0
 ```
 
