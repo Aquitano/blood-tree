@@ -70,7 +70,7 @@ impl Rule {
             Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
             Rule::GoBuildCache => (Rebuildable, "Go build cache", "Compiled packages and test results. The next Go build starts from zero and takes longer."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
-            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Other files in the target folder are not included."),
+            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Files next to these folders are not included."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
             Rule::PythonBytecode => (Safe, "Python bytecode", "Python writes these files again the next time the code runs."),
