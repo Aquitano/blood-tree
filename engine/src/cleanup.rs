@@ -44,6 +44,7 @@ enum Rule {
     BrowserCache,
     PackageCache,
     PnpmTools,
+    GoBuildCache,
     NodeModules,
     CargoTarget,
     DotNetOutput,
@@ -67,6 +68,7 @@ impl Rule {
             Rule::BrowserCache => (Safe, "Browser and app caches", "Copies of pages and images from the web. Close the program first. Sites load a little slower the first time after that; logins and history stay."),
             Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet or Gradle downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
             Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
+            Rule::GoBuildCache => (Rebuildable, "Go build cache", "Compiled packages and test results. The next Go build starts from zero and takes longer."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
             Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Other files in the target folder are not included."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
@@ -167,6 +169,7 @@ impl Finder<'_> {
                 let rule = if self.children(id).any(|v| self.has(v, "links")) { Rule::PnpmTools } else { Rule::PackageCache };
                 folder(rule, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files")))
             }
+            "go-build" => folder(Rule::GoBuildCache, self.has(id, "readme") && self.has(id, "00")),
             "registry" if self.path_ends(id, &[".cargo", "registry"]) && self.has(id, "index") => {
                 contents(Rule::PackageCache, ["cache", "src"].iter().filter_map(|n| self.child(id, n)).collect())
             }
@@ -489,6 +492,13 @@ mod tests {
         assert_eq!(suggest(&[&files]), [only("Package manager caches", &[store])]);
         assert_eq!(suggest(&[&files, &tool]), [only("pnpm store with installed tools", &[store])]);
         assert_eq!(report(&[&files, &tool]).suggestions()[0].safety, Safety::Review);
+    }
+
+    #[test]
+    fn finds_the_go_build_cache() {
+        let cache = r"Users\me\AppData\Local\go-build";
+        let found = suggest(&[&format!(r"{cache}\README"), &format!(r"{cache}\00\00ab-d"), r"Users\me\code\go-build\main.go"]);
+        assert_eq!(found, [only("Go build cache", &[cache])]);
     }
 
     #[test]
