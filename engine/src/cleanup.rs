@@ -43,6 +43,8 @@ enum Rule {
     Temp,
     BrowserCache,
     PackageCache,
+    PnpmTools,
+    GoBuildCache,
     NodeModules,
     CargoTarget,
     DotNetOutput,
@@ -65,8 +67,10 @@ impl Rule {
             Rule::Temp => (Safe, "Old temporary files", "Programs left these in the temp folder and nothing inside has changed for a week. Files that are still open cannot be deleted and stay."),
             Rule::BrowserCache => (Safe, "Browser and app caches", "Copies of pages and images from the web. Close the program first. Sites load a little slower the first time after that; logins and history stay."),
             Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet or Gradle downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
+            Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
+            Rule::GoBuildCache => (Rebuildable, "Go build cache", "Compiled packages and test results. The next Go build starts from zero and takes longer."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
-            Rule::CargoTarget => (Rebuildable, "Rust build folders", "Everything Cargo built. The next build starts from zero and takes longer."),
+            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Files next to these folders are not included."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
             Rule::PythonBytecode => (Safe, "Python bytecode", "Python writes these files again the next time the code runs."),
@@ -161,7 +165,11 @@ impl Finder<'_> {
             "cache2" => folder(Rule::BrowserCache, self.has(id, "entries") && self.path_has(id, "profiles")),
 
             "_cacache" => folder(Rule::PackageCache, self.has(id, "index-v5") && self.has(id, "content-v2")),
-            "store" => folder(Rule::PackageCache, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files"))),
+            "store" => {
+                let rule = if self.children(id).any(|v| self.has(v, "links")) { Rule::PnpmTools } else { Rule::PackageCache };
+                folder(rule, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files")))
+            }
+            "go-build" => folder(Rule::GoBuildCache, self.has(id, "readme") && self.has(id, "00")),
             "registry" if self.path_ends(id, &[".cargo", "registry"]) && self.has(id, "index") => {
                 contents(Rule::PackageCache, ["cache", "src"].iter().filter_map(|n| self.child(id, n)).collect())
             }
@@ -175,7 +183,8 @@ impl Finder<'_> {
             }
             "target" => {
                 let is_cargo = self.has_beside(id, "cargo.toml") && self.has_any(id, &["cachedir.tag", ".rustc_info.json"]);
-                folder(Rule::CargoTarget, is_cargo && !self.is_installed(id))
+                // People keep their own files in here too, so only the folders that Cargo builds in are offered.
+                contents(Rule::CargoTarget, if is_cargo && !self.is_installed(id) { self.cargo_output(id) } else { Vec::new() })
             }
             "bin" | "obj" => {
                 let is_output = if name == "obj" { self.has(id, "project.assets.json") } else { self.has_any(id, &["debug", "release"]) };
@@ -267,6 +276,13 @@ impl Finder<'_> {
 
     fn has_any_beside(&self, id: NodeId, names: &[&str]) -> bool {
         names.iter().any(|name| self.has_beside(id, name))
+    }
+
+    /// Folders like `debug` and `release`, which are one level deeper when Cargo builds for another platform.
+    fn cargo_output(&self, target: NodeId) -> Vec<NodeId> {
+        let is_output = |&f: &NodeId| self.has_any(f, &[".cargo-lock", ".fingerprint"]);
+        let output_in = |f: NodeId| if is_output(&f) { vec![f] } else { self.children(f).filter(is_output).collect() };
+        self.children(target).flat_map(output_in).collect()
     }
 
     fn files(&self, id: NodeId, extensions: &[&str]) -> Vec<NodeId> {
@@ -373,9 +389,13 @@ mod tests {
     use super::*;
     use crate::import::sample_tree;
 
-    fn suggest(paths: &[&str]) -> Vec<(String, Vec<String>, Vec<String>)> {
+    fn report(paths: &[&str]) -> Report {
         let rows: Vec<String> = paths.iter().map(|p| format!("\"C:\\{p}\",10,4096,2020/01/01 10:00:00,32,0,0")).collect();
-        let report = Report::new(sample_tree(&format!("\"C:\\\",0,0,,16,0,0\n{}", rows.join("\n"))));
+        Report::new(sample_tree(&format!("\"C:\\\",0,0,,16,0,0\n{}", rows.join("\n"))))
+    }
+
+    fn suggest(paths: &[&str]) -> Vec<(String, Vec<String>, Vec<String>)> {
+        let report = report(paths);
         let show = |ids: &[NodeId]| {
             let mut paths: Vec<_> = ids.iter().map(|&id| report.tree.path(id).to_string_lossy()[3..].to_owned()).collect();
             paths.sort();
@@ -401,6 +421,7 @@ mod tests {
             r"Users\me\code\app\node_modules\a\node_modules\b\index.js",
             r"Users\me\.tool\projects\rust\Cargo.toml",
             r"Users\me\.tool\projects\rust\target\CACHEDIR.TAG",
+            r"Users\me\.tool\projects\rust\target\debug\.cargo-lock",
             r"Users\me\.tool\projects\web\.git\HEAD",
             r"Users\me\.tool\projects\web\package.json",
             r"Users\me\.tool\projects\web\yarn.lock",
@@ -421,7 +442,7 @@ mod tests {
                 only("Package manager caches", &[r"Users\me\.cargo\registry\cache"]),
                 only("Packages and build output in hidden folders", &[r"Users\me\.tool\projects\web\node_modules"]),
                 only("Recycle bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
-                only("Rust build folders", &[r"Users\me\.tool\projects\rust\target"]),
+                only("Rust build folders", &[r"Users\me\.tool\projects\rust\target\debug"]),
                 only("node_modules folders", &[r"Users\me\code\app\node_modules"]),
             ]
         );
@@ -446,6 +467,38 @@ mod tests {
             r"Program Files\Docker\ext4.vhdx",
         ]);
         assert_eq!(found, []);
+    }
+
+    #[test]
+    fn only_what_cargo_built_is_offered_from_a_target_folder() {
+        let found = suggest(&[
+            r"Users\me\code\rust\Cargo.toml",
+            r"Users\me\code\rust\target\CACHEDIR.TAG",
+            r"Users\me\code\rust\target\banner.png",
+            r"Users\me\code\rust\target\sketches\tree.svg",
+            r"Users\me\code\rust\target\release\.cargo-lock",
+            r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\debug\.cargo-lock",
+            r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\app.zip",
+        ]);
+        let built = [r"Users\me\code\rust\target\release", r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\debug"];
+        assert_eq!(found, [only("Rust build folders", &built)]);
+    }
+
+    #[test]
+    fn a_pnpm_store_that_tools_run_from_needs_a_review() {
+        let store = r"Users\me\AppData\Local\pnpm\store";
+        let files = format!(r"{store}\v11\files\00\a");
+        let tool = format!(r"{store}\v11\links\@\pnpm\12.6.0\ab\node_modules\pnpm\pnpm.exe");
+        assert_eq!(suggest(&[&files]), [only("Package manager caches", &[store])]);
+        assert_eq!(suggest(&[&files, &tool]), [only("pnpm store with installed tools", &[store])]);
+        assert_eq!(report(&[&files, &tool]).suggestions()[0].safety, Safety::Review);
+    }
+
+    #[test]
+    fn finds_the_go_build_cache() {
+        let cache = r"Users\me\AppData\Local\go-build";
+        let found = suggest(&[&format!(r"{cache}\README"), &format!(r"{cache}\00\00ab-d"), r"Users\me\code\go-build\main.go"]);
+        assert_eq!(found, [only("Go build cache", &[cache])]);
     }
 
     #[test]
