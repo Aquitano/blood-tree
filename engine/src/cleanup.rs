@@ -43,6 +43,7 @@ enum Rule {
     Temp,
     BrowserCache,
     PackageCache,
+    PnpmTools,
     NodeModules,
     CargoTarget,
     DotNetOutput,
@@ -65,6 +66,7 @@ impl Rule {
             Rule::Temp => (Safe, "Old temporary files", "Programs left these in the temp folder and nothing inside has changed for a week. Files that are still open cannot be deleted and stay."),
             Rule::BrowserCache => (Safe, "Browser and app caches", "Copies of pages and images from the web. Close the program first. Sites load a little slower the first time after that; logins and history stay."),
             Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet or Gradle downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
+            Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
             Rule::CargoTarget => (Rebuildable, "Rust build folders", "Everything Cargo built. The next build starts from zero and takes longer."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
@@ -161,7 +163,10 @@ impl Finder<'_> {
             "cache2" => folder(Rule::BrowserCache, self.has(id, "entries") && self.path_has(id, "profiles")),
 
             "_cacache" => folder(Rule::PackageCache, self.has(id, "index-v5") && self.has(id, "content-v2")),
-            "store" => folder(Rule::PackageCache, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files"))),
+            "store" => {
+                let rule = if self.children(id).any(|v| self.has(v, "links")) { Rule::PnpmTools } else { Rule::PackageCache };
+                folder(rule, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files")))
+            }
             "registry" if self.path_ends(id, &[".cargo", "registry"]) && self.has(id, "index") => {
                 contents(Rule::PackageCache, ["cache", "src"].iter().filter_map(|n| self.child(id, n)).collect())
             }
@@ -373,9 +378,13 @@ mod tests {
     use super::*;
     use crate::import::sample_tree;
 
-    fn suggest(paths: &[&str]) -> Vec<(String, Vec<String>, Vec<String>)> {
+    fn report(paths: &[&str]) -> Report {
         let rows: Vec<String> = paths.iter().map(|p| format!("\"C:\\{p}\",10,4096,2020/01/01 10:00:00,32,0,0")).collect();
-        let report = Report::new(sample_tree(&format!("\"C:\\\",0,0,,16,0,0\n{}", rows.join("\n"))));
+        Report::new(sample_tree(&format!("\"C:\\\",0,0,,16,0,0\n{}", rows.join("\n"))))
+    }
+
+    fn suggest(paths: &[&str]) -> Vec<(String, Vec<String>, Vec<String>)> {
+        let report = report(paths);
         let show = |ids: &[NodeId]| {
             let mut paths: Vec<_> = ids.iter().map(|&id| report.tree.path(id).to_string_lossy()[3..].to_owned()).collect();
             paths.sort();
@@ -446,6 +455,16 @@ mod tests {
             r"Program Files\Docker\ext4.vhdx",
         ]);
         assert_eq!(found, []);
+    }
+
+    #[test]
+    fn a_pnpm_store_that_tools_run_from_needs_a_review() {
+        let store = r"Users\me\AppData\Local\pnpm\store";
+        let files = format!(r"{store}\v11\files\00\a");
+        let tool = format!(r"{store}\v11\links\@\pnpm\12.6.0\ab\node_modules\pnpm\pnpm.exe");
+        assert_eq!(suggest(&[&files]), [only("Package manager caches", &[store])]);
+        assert_eq!(suggest(&[&files, &tool]), [only("pnpm store with installed tools", &[store])]);
+        assert_eq!(report(&[&files, &tool]).suggestions()[0].safety, Safety::Review);
     }
 
     #[test]
