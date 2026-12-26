@@ -314,7 +314,7 @@ impl<'a, W: Write> Show<'a, W> {
         for s in &suggestions {
             let safety = serde_json::to_string(&s.safety)?;
             let safety = if s.ids.is_empty() { "information only" } else { safety.trim_matches('"') };
-            writeln!(self.out, "{} {} ({safety})\n  {}", self.size(s.bytes).bold(), s.title.bold(), s.detail)?;
+            writeln!(self.out, "{} {} ({safety})\n  {}", self.size(s.bytes).bold(), s.title.bold(), plain(&s.detail))?;
             self.path_lines(report, if s.ids.is_empty() { &s.keep } else { &s.ids })?;
             writeln!(self.out)?;
         }
