@@ -68,7 +68,7 @@ impl Rule {
             Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet or Gradle downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
             Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
-            Rule::CargoTarget => (Rebuildable, "Rust build folders", "Everything Cargo built. The next build starts from zero and takes longer."),
+            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Other files in the target folder are not included."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
             Rule::PythonBytecode => (Safe, "Python bytecode", "Python writes these files again the next time the code runs."),
@@ -180,7 +180,8 @@ impl Finder<'_> {
             }
             "target" => {
                 let is_cargo = self.has_beside(id, "cargo.toml") && self.has_any(id, &["cachedir.tag", ".rustc_info.json"]);
-                folder(Rule::CargoTarget, is_cargo && !self.is_installed(id))
+                // People keep their own files in here too, so only the folders that Cargo builds in are offered.
+                contents(Rule::CargoTarget, if is_cargo && !self.is_installed(id) { self.cargo_output(id) } else { Vec::new() })
             }
             "bin" | "obj" => {
                 let is_output = if name == "obj" { self.has(id, "project.assets.json") } else { self.has_any(id, &["debug", "release"]) };
@@ -272,6 +273,13 @@ impl Finder<'_> {
 
     fn has_any_beside(&self, id: NodeId, names: &[&str]) -> bool {
         names.iter().any(|name| self.has_beside(id, name))
+    }
+
+    /// Folders like `debug` and `release`, which are one level deeper when Cargo builds for another platform.
+    fn cargo_output(&self, target: NodeId) -> Vec<NodeId> {
+        let is_output = |&f: &NodeId| self.has_any(f, &[".cargo-lock", ".fingerprint"]);
+        let output_in = |f: NodeId| if is_output(&f) { vec![f] } else { self.children(f).filter(is_output).collect() };
+        self.children(target).flat_map(output_in).collect()
     }
 
     fn files(&self, id: NodeId, extensions: &[&str]) -> Vec<NodeId> {
@@ -410,6 +418,7 @@ mod tests {
             r"Users\me\code\app\node_modules\a\node_modules\b\index.js",
             r"Users\me\.tool\projects\rust\Cargo.toml",
             r"Users\me\.tool\projects\rust\target\CACHEDIR.TAG",
+            r"Users\me\.tool\projects\rust\target\debug\.cargo-lock",
             r"Users\me\.tool\projects\web\.git\HEAD",
             r"Users\me\.tool\projects\web\package.json",
             r"Users\me\.tool\projects\web\yarn.lock",
@@ -430,7 +439,7 @@ mod tests {
                 only("Package manager caches", &[r"Users\me\.cargo\registry\cache"]),
                 only("Packages and build output in hidden folders", &[r"Users\me\.tool\projects\web\node_modules"]),
                 only("Recycle bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
-                only("Rust build folders", &[r"Users\me\.tool\projects\rust\target"]),
+                only("Rust build folders", &[r"Users\me\.tool\projects\rust\target\debug"]),
                 only("node_modules folders", &[r"Users\me\code\app\node_modules"]),
             ]
         );
@@ -455,6 +464,21 @@ mod tests {
             r"Program Files\Docker\ext4.vhdx",
         ]);
         assert_eq!(found, []);
+    }
+
+    #[test]
+    fn only_what_cargo_built_is_offered_from_a_target_folder() {
+        let found = suggest(&[
+            r"Users\me\code\rust\Cargo.toml",
+            r"Users\me\code\rust\target\CACHEDIR.TAG",
+            r"Users\me\code\rust\target\banner.png",
+            r"Users\me\code\rust\target\sketches\tree.svg",
+            r"Users\me\code\rust\target\release\.cargo-lock",
+            r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\debug\.cargo-lock",
+            r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\app.zip",
+        ]);
+        let built = [r"Users\me\code\rust\target\release", r"Users\me\code\rust\target\x86_64-unknown-linux-gnu\debug"];
+        assert_eq!(found, [only("Rust build folders", &built)]);
     }
 
     #[test]
