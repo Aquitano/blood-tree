@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 
 use crate::report::{Report, id_runs};
-use crate::scan::{NodeId, ROOT, Tree};
+use crate::scan::{NodeId, ROOT, Tree, display_path};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,8 +137,8 @@ impl Report {
                 bytes: ids.iter().map(|&id| tree.counted(id)).sum(),
                 ids,
                 keep: Vec::new(),
-                title: "Caches and build output in use through links".to_owned(),
-                detail: format!("Links in other folders lead into these, for example {}. Whatever uses such a link stops working until it is installed again.", link.display()),
+                title: "Folders in use through links".to_owned(),
+                detail: format!("Links elsewhere lead into these, for example {}. Whatever uses such a link stops working without them.", link.display()),
                 safety: Safety::Review,
             });
         }
@@ -160,8 +160,10 @@ fn linked_from_elsewhere(tree: &Tree, ids: impl Iterator<Item = NodeId>) -> Hash
     links
         .filter_map(|link| {
             let path = tree.path(link);
-            let target = without_dots(&path.parent()?.join(path.read_link().ok()?));
-            let item = target.ancestors().find_map(|at| items.get(&key(at)).copied())?;
+            let item_around = |target: &Path| target.ancestors().find_map(|at| items.get(&key(at)).copied());
+            // The written target still counts when it is gone. The real one sees through other links and short names.
+            let written = without_dots(&path.parent()?.join(path.read_link().ok()?));
+            let item = item_around(&written).or_else(|| item_around(&display_path(&path.canonicalize().ok()?)))?;
             let is_inside = std::iter::successors(Some(link), |&up| tree.parent(up)).any(|up| up == item);
             (!is_inside).then_some((item, path))
         })
@@ -640,8 +642,10 @@ mod tests {
     #[test]
     fn what_a_link_elsewhere_leads_into_needs_a_review() {
         let dir = tempfile::tempdir().unwrap();
+        // The path that a scan uses. The one from `dir` can go through a link or a short name such as `RUNNER~1`.
+        let root = Report::scan(dir.path(), |_| true).unwrap().tree.path(ROOT);
         // Joined part by part, because mklink takes no forward slashes.
-        let at = |path: &str| dir.path().join(path.split('/').collect::<PathBuf>());
+        let at = |path: &str| root.join(path.split('/').collect::<PathBuf>());
         let (package, crates, project) = (at(".bun/install/cache/yaml@2"), at(".cargo/registry/cache/a"), at("code/node_modules"));
         for folder in [&package, &crates, &project, &at(".cargo/registry/index")] {
             fs::create_dir_all(folder).unwrap();
@@ -649,14 +653,19 @@ mod tests {
         for file in [package.join("index.js"), crates.join("a.crate")] {
             fs::write(file, "x".repeat(10_000)).unwrap();
         }
-        let link = project.join("yaml");
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../../.bun/install/cache/yaml@2", &link).unwrap();
+        let make_link = |link: &Path, target: &Path| std::os::unix::fs::symlink(target, link).unwrap();
         // Unlike a symlink, a junction needs no special rights.
         #[cfg(windows)]
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &package]).output().unwrap().status.success());
+        let make_link = |link: &Path, target: &Path| {
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target]).output().unwrap().status.success());
+        };
+        // The link leads through another name of the folder, which only the disk can resolve.
+        let link = project.join("yaml");
+        make_link(&at("bun"), &at(".bun"));
+        make_link(&link, &at("bun/install/cache/yaml@2"));
 
-        let report = Report::scan(dir.path(), |_| true).unwrap();
+        let report = Report::scan(&root, |_| true).unwrap();
         let mut found: Vec<_> = report.suggestions().into_iter().map(|s| (s.safety, report.tree.path(s.ids[0]), s.detail)).collect();
         found.sort_by_key(|(safety, ..)| *safety);
         let [(Safety::Rebuildable, free, _), (Safety::Review, linked, why)] = &found[..] else { panic!("{found:?}") };
