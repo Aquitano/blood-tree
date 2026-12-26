@@ -73,7 +73,7 @@ impl Rule {
             Rule::GoBuildCache => (Rebuildable, "Go build and lint caches", "What Go and linters such as golangci-lint worked out before. The next build, test or lint starts from zero and takes longer."),
             Rule::ShaderCache => (Safe, "Shader caches", "Shaders and GPU programs that the graphics driver compiled. Close games first. They load slower or stutter the first time after that."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
-            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Other files in the target folder are not included."),
+            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Files next to these folders are not included."),
             Rule::UnrealOutput => (Rebuildable, "Unreal build files", "The Intermediate and DerivedDataCache folders of a project. Close the editor first. It compiles the code and shaders again, which can take long in a big project."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
