@@ -367,7 +367,7 @@ fn relative_to(root: &Path, folder: &Path) -> Option<String> {
 }
 
 /// Drops the `\\?\` prefix that `canonicalize` adds.
-fn display_path(verbatim: &Path) -> PathBuf {
+pub(crate) fn display_path(verbatim: &Path) -> PathBuf {
     let text = verbatim.to_string_lossy();
     if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(OsString::from(format!(r"\\{share}")));

@@ -3,13 +3,14 @@
 //! A name alone is never enough: every rule also looks for files that only the program behind the
 //! folder writes, and nothing inside an installed program or the system is ever suggested.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
 use crate::report::{Report, id_runs};
-use crate::scan::{NodeId, ROOT, Tree};
+use crate::scan::{NodeId, ROOT, Tree, display_path};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +116,10 @@ impl Report {
         for finding in findings.into_iter().filter(|f| !is_nested(f.claims)) {
             by_rule.entry(finding.rule).or_default().extend(finding.ids);
         }
+        let unreviewed = by_rule.iter().filter(|(rule, _)| rule.describe().0 != Safety::Review).flat_map(|(_, ids)| ids);
+        let linked = linked_from_elsewhere(tree, unreviewed.copied());
+        by_rule.values_mut().for_each(|ids| ids.retain(|id| !linked.contains_key(id)));
+
         let mut suggestions: Vec<Suggestion> = by_rule
             .into_iter()
             .map(|(rule, mut ids)| {
@@ -124,11 +129,58 @@ impl Report {
                 let (ids, keep) = if rule == Rule::VirtualDisks { (Vec::new(), ids) } else { (ids, Vec::new()) };
                 Suggestion { ids, keep, title: title.to_owned(), detail: detail.to_owned(), safety, bytes }
             })
-            .filter(|s| s.bytes > 0)
             .collect();
+        if let Some(link) = linked.values().min() {
+            let mut ids: Vec<NodeId> = linked.keys().copied().collect();
+            ids.sort_unstable_by_key(|&id| (std::cmp::Reverse(tree.counted(id)), id));
+            suggestions.push(Suggestion {
+                bytes: ids.iter().map(|&id| tree.counted(id)).sum(),
+                ids,
+                keep: Vec::new(),
+                title: "Folders in use through links".to_owned(),
+                detail: format!("Links elsewhere lead into these, for example {}. Whatever uses such a link stops working without them.", link.display()),
+                safety: Safety::Review,
+            });
+        }
+        suggestions.retain(|s| s.bytes > 0);
         suggestions.sort_by_key(|s| std::cmp::Reverse(s.bytes));
         suggestions
     }
+}
+
+/// The items that a link outside of them leads into, each with one such link. A scan does not record where
+/// links lead, so this asks the disk, and finds nothing for a scan from another computer.
+fn linked_from_elsewhere(tree: &Tree, ids: impl Iterator<Item = NodeId>) -> HashMap<NodeId, PathBuf> {
+    let key = |path: &Path| path.to_string_lossy().to_lowercase();
+    let items: HashMap<String, NodeId> = ids.map(|id| (key(&tree.path(id)), id)).collect();
+    if items.is_empty() {
+        return HashMap::new();
+    }
+    let links = id_runs(tree).flat_map_iter(|ids| ids.filter(|&id| tree.is_link(id)));
+    links
+        .filter_map(|link| {
+            let path = tree.path(link);
+            let item_around = |target: &Path| target.ancestors().find_map(|at| items.get(&key(at)).copied());
+            // The written target still counts when it is gone. The real one sees through other links and short names.
+            let written = without_dots(&path.parent()?.join(path.read_link().ok()?));
+            let item = item_around(&written).or_else(|| item_around(&display_path(&path.canonicalize().ok()?)))?;
+            let is_inside = std::iter::successors(Some(link), |&up| tree.parent(up)).any(|up| up == item);
+            (!is_inside).then_some((item, path))
+        })
+        .collect()
+}
+
+/// Resolves `.` and `..` by name alone, so it also works when the target is gone.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    plain
 }
 
 fn components(path: &str) -> Vec<String> {
@@ -411,6 +463,7 @@ impl Finder<'_> {
 mod tests {
     use super::*;
     use crate::import::sample_tree;
+    use std::fs;
 
     fn report(paths: &[&str]) -> Report {
         // A path that starts with a slash is from Linux, and the others are on drive C.
@@ -584,6 +637,40 @@ mod tests {
         ]);
         let built = [r"Users\me\code\game\DerivedDataCache", r"Users\me\code\game\Intermediate"];
         assert_eq!(found, [only("Unreal build files", &built)]);
+    }
+
+    #[test]
+    fn what_a_link_elsewhere_leads_into_needs_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        // The path that a scan uses. The one from `dir` can go through a link or a short name such as `RUNNER~1`.
+        let root = Report::scan(dir.path(), |_| true).unwrap().tree.path(ROOT);
+        // Joined part by part, because mklink takes no forward slashes.
+        let at = |path: &str| root.join(path.split('/').collect::<PathBuf>());
+        let (package, crates, project) = (at(".bun/install/cache/yaml@2"), at(".cargo/registry/cache/a"), at("code/node_modules"));
+        for folder in [&package, &crates, &project, &at(".cargo/registry/index")] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        for file in [package.join("index.js"), crates.join("a.crate")] {
+            fs::write(file, "x".repeat(10_000)).unwrap();
+        }
+        #[cfg(unix)]
+        let make_link = |link: &Path, target: &Path| std::os::unix::fs::symlink(target, link).unwrap();
+        // Unlike a symlink, a junction needs no special rights.
+        #[cfg(windows)]
+        let make_link = |link: &Path, target: &Path| {
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target]).output().unwrap().status.success());
+        };
+        // The link leads through another name of the folder, which only the disk can resolve.
+        let link = project.join("yaml");
+        make_link(&at("bun"), &at(".bun"));
+        make_link(&link, &at("bun/install/cache/yaml@2"));
+
+        let report = Report::scan(&root, |_| true).unwrap();
+        let mut found: Vec<_> = report.suggestions().into_iter().map(|s| (s.safety, report.tree.path(s.ids[0]), s.detail)).collect();
+        found.sort_by_key(|(safety, ..)| *safety);
+        let [(Safety::Rebuildable, free, _), (Safety::Review, linked, why)] = &found[..] else { panic!("{found:?}") };
+        assert_eq!((free, linked), (&at(".cargo/registry/cache"), &at(".bun/install/cache")));
+        assert!(why.contains(&*link.to_string_lossy()), "{why}");
     }
 
     #[test]
