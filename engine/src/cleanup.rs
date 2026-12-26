@@ -74,7 +74,7 @@ impl Rule {
             Rule::GoBuildCache => (Rebuildable, "Go build and lint caches", "What Go and linters such as golangci-lint worked out before. The next build, test or lint starts from zero and takes longer."),
             Rule::ShaderCache => (Safe, "Shader caches", "Shaders and GPU programs that the graphics driver compiled. Close games first. They load slower or stutter the first time after that."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
-            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Other files in the target folder are not included."),
+            Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Files next to these folders are not included."),
             Rule::UnrealOutput => (Rebuildable, "Unreal build files", "The Intermediate and DerivedDataCache folders of a project. Close the editor first. It compiles the code and shaders again, which can take long in a big project."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
@@ -264,7 +264,7 @@ impl Finder<'_> {
             // The engine comes with folders of the same name that it needs.
             "intermediate" | "deriveddatacache" => {
                 let is_project = self.siblings(id).any(|s| self.name(s).ends_with(".uproject"));
-                folder(Rule::UnrealOutput, is_project && !self.path_has(id, "engine"))
+                folder(Rule::UnrealOutput, is_project && !self.path_has(id, "engine") && !self.is_installed(id))
             }
             "bin" | "obj" => {
                 let is_output = if name == "obj" { self.has(id, "project.assets.json") } else { self.has_any(id, &["debug", "release"]) };
@@ -625,6 +625,8 @@ mod tests {
             r"Users\me\code\game\Saved\save.sav",
             r"Users\me\code\game\Intermediate\a.obj",
             r"Users\me\code\game\DerivedDataCache\a.udd",
+            r"Program Files\Sample\Sample.uproject",
+            r"Program Files\Sample\Intermediate\a.obj",
             r"Users\me\Games\UE_5.9\Engine\DerivedDataCache\Compressed.ddp",
             r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\PCG.uplugin",
             r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\Intermediate\a.h",
