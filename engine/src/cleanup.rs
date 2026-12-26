@@ -214,7 +214,7 @@ impl Finder<'_> {
             // The engine comes with folders of the same name that it needs.
             "intermediate" | "deriveddatacache" => {
                 let is_project = self.siblings(id).any(|s| self.name(s).ends_with(".uproject"));
-                folder(Rule::UnrealOutput, is_project && !self.path_has(id, "engine"))
+                folder(Rule::UnrealOutput, is_project && !self.path_has(id, "engine") && !self.is_installed(id))
             }
             "bin" | "obj" => {
                 let is_output = if name == "obj" { self.has(id, "project.assets.json") } else { self.has_any(id, &["debug", "release"]) };
@@ -574,6 +574,8 @@ mod tests {
             r"Users\me\code\game\Saved\save.sav",
             r"Users\me\code\game\Intermediate\a.obj",
             r"Users\me\code\game\DerivedDataCache\a.udd",
+            r"Program Files\Sample\Sample.uproject",
+            r"Program Files\Sample\Intermediate\a.obj",
             r"Users\me\Games\UE_5.9\Engine\DerivedDataCache\Compressed.ddp",
             r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\PCG.uplugin",
             r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\Intermediate\a.h",
