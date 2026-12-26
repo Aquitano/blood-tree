@@ -45,8 +45,10 @@ enum Rule {
     PackageCache,
     PnpmTools,
     GoBuildCache,
+    ShaderCache,
     NodeModules,
     CargoTarget,
+    UnrealOutput,
     DotNetOutput,
     PythonEnvironment,
     PythonBytecode,
@@ -66,11 +68,13 @@ impl Rule {
         match self {
             Rule::Temp => (Safe, "Old temporary files", "Programs left these in the temp folder and nothing inside has changed for a week. Files that are still open cannot be deleted and stay."),
             Rule::BrowserCache => (Safe, "Browser and app caches", "Copies of pages and images from the web. Close the program first. Sites load a little slower the first time after that; logins and history stay."),
-            Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet or Gradle downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
+            Rule::PackageCache => (Rebuildable, "Package manager caches", "Packages that npm, bun, pnpm, Yarn, Cargo, pip, uv, NuGet, Gradle, Go, Homebrew or mise downloaded. They are downloaded again when a project needs them, which takes an internet connection."),
             Rule::PnpmTools => (Review, "pnpm store with installed tools", "Tools that pnpm installed run from the links folder in this store, sometimes pnpm itself. They stop working without it until you install them again. To remove only what nothing uses, run pnpm store prune."),
-            Rule::GoBuildCache => (Rebuildable, "Go build cache", "Compiled packages and test results. The next Go build starts from zero and takes longer."),
+            Rule::GoBuildCache => (Rebuildable, "Go build and lint caches", "What Go and linters such as golangci-lint worked out before. The next build, test or lint starts from zero and takes longer."),
+            Rule::ShaderCache => (Safe, "Shader caches", "Shaders and GPU programs that the graphics driver compiled. Close games first. They load slower or stutter the first time after that."),
             Rule::NodeModules => (Rebuildable, "node_modules folders", "Installed JavaScript packages. The project does not run until you install them again, for example with npm install."),
             Rule::CargoTarget => (Rebuildable, "Rust build folders", "What Cargo built. The next build starts from zero and takes longer. Files next to these folders are not included."),
+            Rule::UnrealOutput => (Rebuildable, "Unreal build files", "The Intermediate and DerivedDataCache folders of a project. Close the editor first. It compiles the code and shaders again, which can take long in a big project."),
             Rule::DotNetOutput => (Rebuildable, ".NET build folders", "The bin and obj folders next to a project file. The next build creates them again."),
             Rule::PythonEnvironment => (Rebuildable, "Python environments", "Installed Python packages of a project that lists what it needs. Create the environment again before running the project."),
             Rule::PythonBytecode => (Safe, "Python bytecode", "Python writes these files again the next time the code runs."),
@@ -139,8 +143,27 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    /// Decides from a folder's name which evidence to look for.
     fn examine(&self, id: NodeId) -> Option<Finding> {
+        self.by_name(id).or_else(|| self.by_contents(id))
+    }
+
+    /// Finds folders that people can call anything, by a file that only one kind of program writes.
+    fn by_contents(&self, id: NodeId) -> Option<Finding> {
+        let finding = |rule, ids: Vec<NodeId>, claims| (!ids.is_empty()).then_some(Finding { rule, claims, ids });
+        if self.has(id, ".rustc_info.json") && !self.is_installed(id) {
+            // People keep their own files in here too, so only the folders that Cargo builds in are offered.
+            return finding(Rule::CargoTarget, self.cargo_output(id), id);
+        }
+        if self.has(id, "trim.txt") && self.has(id, "readme") && self.has(id, "00") {
+            return finding(Rule::GoBuildCache, vec![id], id);
+        }
+        let disks: Vec<NodeId> = ["ext4.vhdx", "docker_data.vhdx"].iter().filter_map(|name| self.child(id, name)).collect();
+        let first = *disks.first()?;
+        finding(Rule::VirtualDisks, disks, first).filter(|_| !self.is_on_system(first))
+    }
+
+    /// Decides from a folder's name which evidence to look for.
+    fn by_name(&self, id: NodeId) -> Option<Finding> {
         let name = if id == ROOT { self.root.last()?.clone() } else { self.tree.name(id).to_lowercase() };
         let folder = |rule, is_match: bool| is_match.then(|| Finding { rule, claims: id, ids: vec![id] });
         let contents = |rule, ids: Vec<NodeId>| (!ids.is_empty()).then_some(Finding { rule, claims: id, ids });
@@ -169,22 +192,29 @@ impl Finder<'_> {
                 let rule = if self.children(id).any(|v| self.has(v, "links")) { Rule::PnpmTools } else { Rule::PackageCache };
                 folder(rule, self.path_ends(id, &["pnpm", "store"]) && self.children(id).any(|v| self.has(v, "files")))
             }
-            "go-build" => folder(Rule::GoBuildCache, self.has(id, "readme") && self.has(id, "00")),
             "registry" if self.path_ends(id, &[".cargo", "registry"]) && self.has(id, "index") => {
                 contents(Rule::PackageCache, ["cache", "src"].iter().filter_map(|n| self.child(id, n)).collect())
             }
             "packages" => folder(Rule::PackageCache, self.path_ends(id, &[".nuget", "packages"])),
             "caches" => folder(Rule::PackageCache, self.path_ends(id, &[".gradle", "caches"]) && self.children(id).any(|c| self.name(c).starts_with("modules-"))),
 
+            "mod" => folder(Rule::PackageCache, self.path_ends(id, &["pkg", "mod"]) && self.child(id, "cache").is_some_and(|c| self.has(c, "download"))),
+            "downloads" if [".cache", "caches"].iter().any(|cache| self.path_ends(id, &[cache, "homebrew", "downloads"])) => folder(Rule::PackageCache, true),
+            "downloads" if self.path_ends(id, &["mise", "downloads"]) => folder(Rule::PackageCache, self.has_beside(id, "installs")),
+
+            "d3dscache" => folder(Rule::ShaderCache, self.path_ends(id, &["appdata", "local", "d3dscache"])),
+            "dxcache" | "glcache" | "computecache" => folder(Rule::ShaderCache, self.path_has(id, "nvidia") || self.path_has(id, ".nv")),
+            "mesa_shader_cache" | "mesa_shader_cache_db" => folder(Rule::ShaderCache, self.path_has(id, ".cache")),
+
             "node_modules" => {
                 let lock_files = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"];
                 let is_project = self.has_beside(id, "package.json") && self.has_any_beside(id, &lock_files);
                 folder(self.in_project(id, Rule::NodeModules)?, is_project)
             }
-            "target" => {
-                let is_cargo = self.has_beside(id, "cargo.toml") && self.has_any(id, &["cachedir.tag", ".rustc_info.json"]);
-                // People keep their own files in here too, so only the folders that Cargo builds in are offered.
-                contents(Rule::CargoTarget, if is_cargo && !self.is_installed(id) { self.cargo_output(id) } else { Vec::new() })
+            // The engine comes with folders of the same name that it needs.
+            "intermediate" | "deriveddatacache" => {
+                let is_project = self.siblings(id).any(|s| self.name(s).ends_with(".uproject"));
+                folder(Rule::UnrealOutput, is_project && !self.path_has(id, "engine") && !self.is_installed(id))
             }
             "bin" | "obj" => {
                 let is_output = if name == "obj" { self.has(id, "project.assets.json") } else { self.has_any(id, &["debug", "release"]) };
@@ -235,14 +265,7 @@ impl Finder<'_> {
             }
             ".trash" => contents(Rule::RecycleBin, if self.is_home(self.tree.parent(id)?) { self.tree.children(id).collect() } else { Vec::new() }),
             "files" if self.path_ends(id, &[".local", "share", "trash", "files"]) => contents(Rule::RecycleBin, self.tree.children(id).collect()),
-            _ => {
-                let disks = self.tree.children(id).filter(|&f| !self.tree.is_dir(f)).filter(|&f| {
-                    let name = self.tree.name(f);
-                    name.eq_ignore_ascii_case("ext4.vhdx") || name.eq_ignore_ascii_case("docker_data.vhdx")
-                });
-                let disks: Vec<NodeId> = disks.collect();
-                disks.first().copied().filter(|&disk| !self.is_on_system(disk)).map(|claims| Finding { rule: Rule::VirtualDisks, claims, ids: disks })
-            }
+            _ => None,
         }
     }
 
@@ -390,14 +413,17 @@ mod tests {
     use crate::import::sample_tree;
 
     fn report(paths: &[&str]) -> Report {
-        let rows: Vec<String> = paths.iter().map(|p| format!("\"C:\\{p}\",10,4096,2020/01/01 10:00:00,32,0,0")).collect();
-        Report::new(sample_tree(&format!("\"C:\\\",0,0,,16,0,0\n{}", rows.join("\n"))))
+        // A path that starts with a slash is from Linux, and the others are on drive C.
+        let root = if paths[0].starts_with('/') { "/" } else { "C:\\" };
+        let rows: Vec<String> =
+            paths.iter().map(|p| format!("\"{root}{}\",10,4096,2020/01/01 10:00:00,32,0,0", p.trim_start_matches('/'))).collect();
+        Report::new(sample_tree(&format!("\"{root}\",0,0,,16,0,0\n{}", rows.join("\n"))))
     }
 
     fn suggest(paths: &[&str]) -> Vec<(String, Vec<String>, Vec<String>)> {
         let report = report(paths);
         let show = |ids: &[NodeId]| {
-            let mut paths: Vec<_> = ids.iter().map(|&id| report.tree.path(id).to_string_lossy()[3..].to_owned()).collect();
+            let mut paths: Vec<_> = ids.iter().map(|&id| report.tree.path(id).to_string_lossy().trim_start_matches("C:\\").to_owned()).collect();
             paths.sort();
             paths
         };
@@ -419,8 +445,7 @@ mod tests {
             r"Users\me\code\app\package.json",
             r"Users\me\code\app\bun.lock",
             r"Users\me\code\app\node_modules\a\node_modules\b\index.js",
-            r"Users\me\.tool\projects\rust\Cargo.toml",
-            r"Users\me\.tool\projects\rust\target\CACHEDIR.TAG",
+            r"Users\me\.tool\projects\rust\target\.rustc_info.json",
             r"Users\me\.tool\projects\rust\target\debug\.cargo-lock",
             r"Users\me\.tool\projects\web\.git\HEAD",
             r"Users\me\.tool\projects\web\package.json",
@@ -472,8 +497,7 @@ mod tests {
     #[test]
     fn only_what_cargo_built_is_offered_from_a_target_folder() {
         let found = suggest(&[
-            r"Users\me\code\rust\Cargo.toml",
-            r"Users\me\code\rust\target\CACHEDIR.TAG",
+            r"Users\me\code\rust\target\.rustc_info.json",
             r"Users\me\code\rust\target\banner.png",
             r"Users\me\code\rust\target\sketches\tree.svg",
             r"Users\me\code\rust\target\release\.cargo-lock",
@@ -495,10 +519,71 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_go_build_cache() {
-        let cache = r"Users\me\AppData\Local\go-build";
-        let found = suggest(&[&format!(r"{cache}\README"), &format!(r"{cache}\00\00ab-d"), r"Users\me\code\go-build\main.go"]);
-        assert_eq!(found, [only("Go build cache", &[cache])]);
+    fn caches_are_known_by_what_is_in_them() {
+        let found = suggest(&[
+            "/home/me/.cache/review/target-3/.rustc_info.json",
+            "/home/me/.cache/review/target-3/debug/.cargo-lock",
+            "/home/me/.cache/review/go-cache/README",
+            "/home/me/.cache/review/go-cache/trim.txt",
+            "/home/me/.cache/review/go-cache/00/00ab-d",
+            "/home/me/code/go-build/main.go",
+            "/home/me/code/garden/trim.txt",
+            "/home/me/code/garden/README",
+        ]);
+        let expected = [
+            only("Go build and lint caches", &["/home/me/.cache/review/go-cache"]),
+            only("Rust build folders", &["/home/me/.cache/review/target-3/debug"]),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn finds_downloads_that_tools_keep() {
+        let found = suggest(&[
+            "/home/me/go/pkg/mod/cache/download/a.zip",
+            "/home/me/go/pkg/mod/github.com/a/b/package.json",
+            "/home/me/.cache/Homebrew/downloads/a.bottle.tar.gz",
+            "/home/me/.local/share/mise/installs/node/bin",
+            "/home/me/.local/share/mise/downloads/node.tar.gz",
+            "/home/me/music/downloads/a.mp3",
+            "/home/me/code/game/pkg/mod/main.go",
+        ]);
+        let downloads = ["/home/me/.cache/Homebrew/downloads", "/home/me/.local/share/mise/downloads", "/home/me/go/pkg/mod"];
+        assert_eq!(found, [only("Package manager caches", &downloads)]);
+    }
+
+    #[test]
+    fn finds_shader_caches_on_both_systems() {
+        let windows = [
+            r"Users\me\AppData\LocalLow\NVIDIA\PerDriverVersion\DXCache",
+            r"Users\me\AppData\Local\D3DSCache",
+            r"Users\me\AppData\Local\NVIDIA\DXCache",
+        ];
+        let files = windows.map(|folder| format!(r"{folder}\a.bin"));
+        assert_eq!(suggest(&[&files[0], &files[1], &files[2], r"Users\me\code\DXCache\main.c"]), [only("Shader caches", &windows)]);
+
+        let linux = ["/home/me/.cache/mesa_shader_cache", "/home/me/.cache/nvidia/GLCache", "/home/me/.nv/ComputeCache"];
+        let files = linux.map(|folder| format!("{folder}/a.bin"));
+        assert_eq!(suggest(&[&files[0], &files[1], &files[2]]), [only("Shader caches", &linux)]);
+    }
+
+    #[test]
+    fn unreal_build_files_are_offered_for_projects_but_not_for_the_engine() {
+        let found = suggest(&[
+            r"Users\me\code\game\Game.uproject",
+            r"Users\me\code\game\Saved\save.sav",
+            r"Users\me\code\game\Intermediate\a.obj",
+            r"Users\me\code\game\DerivedDataCache\a.udd",
+            r"Program Files\Sample\Sample.uproject",
+            r"Program Files\Sample\Intermediate\a.obj",
+            r"Users\me\Games\UE_5.9\Engine\DerivedDataCache\Compressed.ddp",
+            r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\PCG.uplugin",
+            r"Users\me\Games\UE_5.9\Engine\Plugins\PCG\Intermediate\a.h",
+            r"Users\me\Games\UE_5.9\Engine\Source\Programs\LiveLinkHub\LiveLinkHub.uproject",
+            r"Users\me\Games\UE_5.9\Engine\Source\Programs\LiveLinkHub\Intermediate\a.h",
+        ]);
+        let built = [r"Users\me\code\game\DerivedDataCache", r"Users\me\code\game\Intermediate"];
+        assert_eq!(found, [only("Unreal build files", &built)]);
     }
 
     #[test]
