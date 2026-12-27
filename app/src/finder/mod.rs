@@ -315,8 +315,8 @@ impl Finder {
                 Message::Loaded(Err(_)) if self.live().is_some() => {}
                 Message::Loaded(Err(error)) => {
                     self.status = Status::Missing;
-                    // Without an index there is nothing to wait with in the tray.
-                    if let Some(app) = self.app.as_ref().filter(|app| !app.is_visible()) {
+                    // Without an index there is nothing to wait with in the tray. A window may just not be there yet.
+                    if let Some(app) = self.app.as_ref().filter(|app| program::is_background() && !app.is_visible()) {
                         app.quit();
                     }
                     self.open_setup();

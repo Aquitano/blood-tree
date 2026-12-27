@@ -26,7 +26,7 @@ pub fn is_done() -> bool {
     !is_guest() && pipe::show()
 }
 
-fn is_background() -> bool {
+pub fn is_background() -> bool {
     std::env::args_os().nth(1).is_some_and(|arg| arg == BACKGROUND_FLAG)
 }
 
