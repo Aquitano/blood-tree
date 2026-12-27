@@ -1,0 +1,688 @@
+//! The search page: what is typed and what the live index finds.
+
+mod keeping;
+mod program;
+pub mod view;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use blood_tree_engine::elevation::ElevationError;
+use blood_tree_engine::index::pipe::{self, HelperError};
+use blood_tree_engine::index::{Index, ItemId, Live, Order, SortBy};
+use blood_tree_engine::query::{Dialect, Query};
+use blood_tree_engine::scan::{Flags, Progress};
+use blood_tree_engine::{actions, elevation, shell_menu};
+use rune::{AppHandle, Key, KeyEvent, Latest, Mods, ShortcutId, TextEdit, Tray, Tx, WakeKey, Waker};
+use rune_kit::{SortDir, TableState};
+
+use keeping::{Building, Setup, Shared};
+pub use program::{attach, is_done};
+
+use crate::selection::Selection;
+use crate::settings::Settings;
+use crate::state::{BIN, State};
+
+/// The keys of the search field and of the list below it.
+pub const FIELD: &str = "find";
+pub const TABLE: &str = "found";
+/// The key of the button that deletes.
+pub const REMOVE_BUTTON: &str = "confirm-found";
+
+/// A list that keeps changing is searched again at most this often, and never for more than a tenth of the time.
+const REFRESH: Duration = Duration::from_millis(400);
+/// The window keeps a key for every row and compares them all when the list changes, which should not be felt.
+const MOST_LISTED: usize = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// Nobody has asked for an index yet.
+    Missing,
+    Loading,
+    Ready,
+    /// Another process of this program has it.
+    Elsewhere,
+}
+
+/// What a row shows. Kept until the next search, because the numbers of items change under a drawn list.
+#[derive(Clone)]
+pub struct Row {
+    pub name: String,
+    pub folder: String,
+    pub size: u64,
+    pub modified: u32,
+    pub flags: Flags,
+}
+
+/// Items waiting for the user to confirm that they go.
+pub struct Removal {
+    pub paths: Vec<PathBuf>,
+    pub bytes: u64,
+    pub folders: usize,
+}
+
+/// What a finished search hands over.
+struct Answer {
+    ids: Vec<ItemId>,
+    total: usize,
+    took: Duration,
+    numbering: u64,
+    is_new: bool,
+    /// Nothing when the selected items were renumbered on the way.
+    selection: Option<Found>,
+}
+
+/// What became of the items that were selected when a search began.
+struct Found {
+    gone: HashSet<ItemId>,
+    /// The current item and its row.
+    cursor: Option<(ItemId, usize)>,
+}
+
+enum Message {
+    Loaded(Result<Arc<Live>, String>),
+    Progress(Progress),
+    Built(Result<Arc<Live>, HelperError>),
+    Changed,
+    Outdated,
+    Renumbered { from: u64, to: u64, new_ids: Vec<ItemId> },
+    Unsaved(String),
+}
+
+pub struct Finder {
+    /// The window shows the search page, and not what uses the space of a disk.
+    pub is_open: bool,
+    pub status: Status,
+    shared: Arc<Shared>,
+    app: Option<AppHandle<State>>,
+    waker: Option<Waker>,
+    messages: (Sender<Message>, Receiver<Message>),
+    pub setup: Option<Setup>,
+    pub building: Option<Building>,
+
+    pub text: TextEdit,
+    pub error: Option<String>,
+    pub ids: Vec<ItemId>,
+    pub total: usize,
+    pub took: Duration,
+    /// Which numbers the items in `ids` have.
+    numbering: u64,
+    pub table: TableState,
+    pub selection: Selection,
+    drawn: RefCell<HashMap<usize, Row>>,
+    searcher: Latest<Answer>,
+    /// An answer that counts in new numbers, which `ids` and the selection have yet to hear of.
+    early: Option<Answer>,
+    /// Ends the running search.
+    stop: Arc<AtomicBool>,
+    /// The index has changed since the last search.
+    is_stale: bool,
+    searched: Instant,
+    /// The list has new contents, which are to be read from the top.
+    pub is_new: bool,
+    pub confirming: Option<Removal>,
+    pub shows_syntax: bool,
+
+    tray: Option<Tray>,
+    hotkey: Option<ShortcutId>,
+}
+
+impl Finder {
+    pub fn new(settings: &Settings) -> Finder {
+        let mut table = TableState::new().key(TABLE);
+        let order = settings.found_order;
+        table.set_sort(column(order.by), direction(order));
+        Finder {
+            is_open: false,
+            status: Status::Missing,
+            shared: Arc::default(),
+            app: None,
+            waker: None,
+            messages: mpsc::channel(),
+            setup: None,
+            building: None,
+            text: TextEdit::new(""),
+            error: None,
+            ids: Vec::new(),
+            total: 0,
+            took: Duration::ZERO,
+            numbering: 0,
+            table,
+            selection: Selection::default(),
+            drawn: RefCell::default(),
+            searcher: Latest::default(),
+            early: None,
+            stop: Arc::default(),
+            is_stale: false,
+            searched: Instant::now(),
+            is_new: false,
+            confirming: None,
+            shows_syntax: false,
+            tray: None,
+            hotkey: None,
+        }
+    }
+
+    pub fn app(&self) -> Option<AppHandle<State>> {
+        self.app.clone()
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.searcher.set_waker(waker.clone());
+        self.waker = Some(waker);
+    }
+
+    pub fn live(&self) -> Option<Arc<Live>> {
+        self.shared.live()
+    }
+
+    pub fn is_working(&self) -> bool {
+        self.status == Status::Loading || self.building.is_some() || self.searcher.is_busy()
+    }
+
+    fn sender(&self) -> impl Fn(Message) + Clone + Send + 'static {
+        let (sender, waker) = (self.messages.0.clone(), self.waker.clone());
+        move |message| {
+            let _ = sender.send(message);
+            waker.iter().for_each(|w| w());
+        }
+    }
+
+    /// Asks for the frames that the page needs beyond this one.
+    pub fn before_frame(&mut self, tx: &mut Tx) {
+        const SEARCH_AGAIN: WakeKey = WakeKey::new(1);
+        if std::mem::take(&mut self.is_new) {
+            tx.scroll_into_view_in(TABLE, "0");
+        }
+        if let Some(due) = self.due() {
+            tx.wake_after_key(SEARCH_AGAIN, due);
+        }
+    }
+
+    fn set_shown(&self, is_shown: bool) {
+        self.shared.is_shown.store(is_shown, Ordering::Relaxed);
+        if let Some(live) = self.live() {
+            live.set_watched(is_shown);
+        }
+    }
+
+    /// Lets go of everything that only a window needs.
+    pub fn hide(&mut self) {
+        self.set_shown(false);
+        self.stop.store(true, Ordering::Relaxed);
+        self.searcher.cancel();
+        self.early = None;
+        self.text = TextEdit::new("");
+        (self.error, self.confirming, self.shows_syntax, self.is_stale) = (None, None, false, false);
+        self.clear_list();
+        if self.building.is_none() {
+            self.setup = None;
+        }
+    }
+
+    /// Forgets every number of an item. Those of another index would mean other files.
+    fn clear_list(&mut self) {
+        (self.ids, self.total) = (Vec::new(), 0);
+        self.drawn.borrow_mut().clear();
+        self.selection.clear();
+        self.table.reset_selection();
+    }
+
+    // Searching
+
+    fn search(&mut self, order: Order, is_new: bool) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.is_stale = false;
+        self.searched = Instant::now();
+        if is_new {
+            self.error = None;
+        }
+        let Some(live) = self.live().filter(|_| self.shared.is_shown.load(Ordering::Relaxed)) else { return };
+        let query = match Query::parse_for(Dialect::Live, &self.text.text, SystemTime::now()) {
+            Ok(query) => query,
+            Err(error) => {
+                self.searcher.cancel();
+                self.error = Some(error.message);
+                return;
+            }
+        };
+        self.stop = Arc::new(AtomicBool::new(false));
+        let (stop, asked, current, asked_numbering) = (self.stop.clone(), self.selection.sorted(), self.selection.current(), self.numbering);
+        self.searcher.request((), move |()| {
+            let index = live.read();
+            let started = Instant::now();
+            let found = index.search(&query, order, MOST_LISTED, &stop);
+            let took = started.elapsed();
+            let selection = (!is_new && asked_numbering == index.numbering).then(|| {
+                let mut gone: HashSet<ItemId> = asked.into_iter().collect();
+                if !gone.is_empty() {
+                    found.ids.iter().for_each(|id| _ = gone.remove(id));
+                }
+                Found { gone, cursor: current.and_then(|id| Some((id, found.ids.iter().position(|&at| at == id)?))) }
+            });
+            Answer { ids: found.ids, total: found.total, took, numbering: index.numbering, is_new, selection }
+        });
+    }
+
+    fn land(&mut self, answer: Answer) {
+        self.searched = Instant::now();
+        (self.ids, self.total, self.took) = (answer.ids, answer.total, answer.took);
+        self.drawn.borrow_mut().clear();
+        if answer.is_new {
+            self.selection.clear();
+            self.table.reset_selection();
+            self.is_new = true;
+        } else if let Some(Found { gone, cursor }) = answer.selection {
+            // Nothing may stay selected out of sight.
+            self.selection.renumber(|id| (!gone.contains(&id)).then_some(id));
+            self.place_cursor(cursor);
+        } else {
+            self.is_stale = true;
+        }
+    }
+
+    fn place_cursor(&mut self, cursor: Option<(ItemId, usize)>) {
+        match cursor.filter(|&(id, _)| self.selection.current() == Some(id)) {
+            Some((_, row)) => {
+                let key = row.to_string();
+                if self.table.cursor() != Some(&key) {
+                    self.table.select(key);
+                }
+            }
+            None => self.table.reset_selection(),
+        }
+    }
+
+    fn renumber(&mut self, from: u64, to: u64, new_ids: &[ItemId]) {
+        if from != self.numbering {
+            return;
+        }
+        let now = |id: ItemId| new_ids.get(id as usize).copied().filter(|&id| id != ItemId::MAX);
+        // Rows of items that are gone stay until the next search, which is due anyway.
+        self.ids.iter_mut().for_each(|id| *id = now(*id).unwrap_or(ItemId::MAX));
+        self.selection.renumber(now);
+        self.numbering = to;
+    }
+
+    /// Takes in what the threads have to say. Returns whether anything visible changed.
+    fn poll(&mut self, order: Order) -> bool {
+        let mut changed = false;
+        while let Ok(message) = self.messages.1.try_recv() {
+            changed |= !matches!(message, Message::Changed | Message::Renumbered { .. });
+            match message {
+                Message::Progress(progress) => {
+                    if let Some(building) = &mut self.building {
+                        building.progress = progress;
+                    }
+                }
+                Message::Loaded(Ok(live)) => self.take_on(&live, order),
+                Message::Loaded(Err(error)) => {
+                    self.status = Status::Missing;
+                    // Without an index there is nothing to wait with in the tray.
+                    if let Some(app) = self.app.as_ref().filter(|app| !app.is_visible()) {
+                        app.quit();
+                    }
+                    self.open_setup();
+                    if let Some(setup) = &mut self.setup {
+                        setup.error = Some(format!("The saved index cannot be used. {error}"));
+                    }
+                }
+                Message::Built(Ok(live)) => {
+                    (self.building, self.setup) = (None, None);
+                    self.take_on(&live, order);
+                }
+                Message::Built(Err(error)) => {
+                    self.building = None;
+                    let error = match error {
+                        HelperError::Cancelled => None,
+                        HelperError::Elevation(ElevationError::Declined) => Some("Administrator rights were declined. The slower way works without them.".to_owned()),
+                        error => Some(error.to_string()),
+                    };
+                    *self.setup.as_mut().map_or(&mut self.error, |setup| &mut setup.error) = error;
+                }
+                Message::Changed => self.is_stale = true,
+                Message::Outdated => self.rebuild(),
+                Message::Renumbered { from, to, new_ids } => self.renumber(from, to, &new_ids),
+                Message::Unsaved(error) => self.error = Some(format!("The index could not be saved, so the next start has to read the drives again. {error}")),
+            }
+        }
+        if let Some(answer) = self.searcher.take().or_else(|| self.early.take()) {
+            match answer.numbering.cmp(&self.numbering) {
+                std::cmp::Ordering::Equal => {
+                    self.land(answer);
+                    changed = true;
+                }
+                std::cmp::Ordering::Greater => self.early = Some(answer),
+                std::cmp::Ordering::Less => self.search(order, answer.is_new),
+            }
+        }
+        changed
+    }
+
+    fn take_on(&mut self, live: &Live, order: Order) {
+        let is_first = std::mem::replace(&mut self.status, Status::Ready) != Status::Ready;
+        live.set_watched(self.shared.is_shown.load(Ordering::Relaxed));
+        self.clear_list();
+        self.numbering = live.read().numbering;
+        self.search(order, is_first);
+        self.wait_shortly();
+    }
+
+    /// Most searches are done by then, so the list changes in the same picture as what caused it.
+    fn wait_shortly(&self) {
+        const PATIENCE: Duration = Duration::from_millis(15);
+        while self.searcher.is_pending() && self.searched.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// How long until the list should be searched again, if it should.
+    pub fn due(&self) -> Option<Duration> {
+        let is_due = self.is_stale && !self.searcher.is_busy() && self.shared.is_shown.load(Ordering::Relaxed);
+        is_due.then(|| REFRESH.max(self.took * 10).saturating_sub(self.searched.elapsed()))
+    }
+
+    // Reading the list
+
+    /// What a row shows, or nothing for the moment in which its item has a number that is not known yet.
+    pub fn row(&self, at: usize) -> Option<Row> {
+        if let Some(row) = self.drawn.borrow().get(&at) {
+            return Some(row.clone());
+        }
+        const MOST_DRAWN: usize = 4096;
+        let row = self.with_index(|index| read(index, *self.ids.get(at)?))?;
+        let mut drawn = self.drawn.borrow_mut();
+        if drawn.len() >= MOST_DRAWN {
+            drawn.clear();
+        }
+        drawn.insert(at, row.clone());
+        Some(row)
+    }
+
+    /// Reads from the index while the numbers in `ids` are those of the index.
+    fn with_index<T>(&self, read: impl FnOnce(&Index) -> Option<T>) -> Option<T> {
+        let live = self.live()?;
+        let index = live.read();
+        if index.numbering == self.numbering { read(&index) } else { None }
+    }
+
+    /// The selected items from top to bottom.
+    fn selected(&self) -> Vec<ItemId> {
+        match self.selection.only() {
+            Some(id) => vec![id],
+            None => self.ids.iter().copied().filter(|&id| self.selection.contains(id)).collect(),
+        }
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let selected = self.selected();
+        self.with_index(|index| Some(selected.into_iter().map(|id| PathBuf::from(index.path(id))).collect())).unwrap_or_default()
+    }
+
+    /// The path and size of the one selected item.
+    pub fn described(&self) -> Option<(String, Row)> {
+        let id = self.selection.only()?;
+        self.with_index(|index| Some((index.path(id), read(index, id)?)))
+    }
+
+    /// Takes a click or an arrow key that landed on a row.
+    pub fn press_row(&mut self, key: &str, mods: Mods) {
+        let Some(&id) = key.parse().ok().and_then(|at: usize| self.ids.get(at)) else { return };
+        self.selection.pick(id, mods, if mods.shift { &self.ids } else { &[] });
+    }
+
+    /// Prepares a right click on a row: it keeps a selection that holds the row, else selects the row.
+    pub fn aim_at_row(&mut self, at: usize) {
+        if !self.ids.get(at).is_some_and(|&id| self.selection.contains(id)) {
+            self.table.select(at.to_string());
+            self.press_row(&at.to_string(), Mods::NONE);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection.set(self.ids.iter().copied());
+    }
+
+    pub fn select_current_only(&mut self) {
+        if let Some(id) = self.selection.current().filter(|_| self.selection.len() > 1) {
+            self.selection.pick(id, Mods::NONE, &[]);
+        }
+    }
+
+    pub fn move_to_first_row(&mut self, tx: &mut Tx) {
+        if !self.ids.is_empty() {
+            self.table.reveal("0", tx);
+            self.press_row("0", Mods::NONE);
+        }
+    }
+
+    /// Everything selected that is not inside something else that is selected.
+    fn removal(&self) -> Option<Removal> {
+        let selected = self.selected();
+        self.with_index(|index| {
+            let is_inner = |id: ItemId| index.ancestors(id).any(|up| self.selection.contains(up));
+            // A drive has no folder above it, and does not fit in the recycle bin.
+            let ids: Vec<ItemId> = selected.into_iter().filter(|&id| index.parent(id).is_some() && !is_inner(id)).collect();
+            (!ids.is_empty()).then(|| Removal {
+                bytes: ids.iter().map(|&id| index.info(id).size).sum(),
+                folders: ids.iter().filter(|&&id| index.is_dir(id)).count(),
+                paths: ids.into_iter().map(|id| PathBuf::from(index.path(id))).collect(),
+            })
+        })
+    }
+}
+
+fn read(index: &Index, id: ItemId) -> Option<Row> {
+    if id == ItemId::MAX {
+        return None;
+    }
+    let info = index.info(id);
+    Some(Row { name: index.name(id).to_owned(), folder: index.folder(id), size: info.size, modified: info.modified, flags: info.flags })
+}
+
+pub fn column(by: SortBy) -> &'static str {
+    match by {
+        SortBy::Name => "name",
+        SortBy::Path => "path",
+        SortBy::Size => "size",
+        SortBy::Modified => "modified",
+        SortBy::Extension => "extension",
+    }
+}
+
+fn direction(order: Order) -> SortDir {
+    if order.is_descending { SortDir::Descending } else { SortDir::Ascending }
+}
+
+/// The part of the window's state that the search page works on together with the rest.
+impl State {
+    pub fn search_everything(&mut self) {
+        self.finder.search(self.settings.found_order, true);
+        self.finder.wait_shortly();
+        self.finder.poll(self.settings.found_order);
+        // Who has found something may want its menu next.
+        if self.finder.app.is_some() && !self.finder.text.text.is_empty() && !elevation::is_elevated()
+            && let Some(path) = self.finder.with_index(|index| self.finder.ids.first().map(|&id| index.path(id)))
+        {
+            shell_menu::warm_up(path.into());
+        }
+    }
+
+    /// Takes a key while the page is open. Returns whether it was one for the page.
+    pub fn finder_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+        if !self.finder.is_open {
+            return None;
+        }
+        if self.finder.shows_syntax {
+            self.finder.shows_syntax = !matches!(event.key, Key::Escape | Key::Enter | Key::Function(1));
+            return Some(!self.finder.shows_syntax);
+        }
+        if self.finder.confirming.is_none() {
+            return Some(view::on_key(self, event, tx));
+        }
+        match event.key {
+            Key::Enter if tx.focused() == Some(REMOVE_BUTTON) => self.remove_found(),
+            Key::Enter | Key::Escape => self.cancel_removing_found(),
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+
+    pub fn poll_finder(&mut self) -> bool {
+        let was = self.finder.status;
+        if self.finder.due() == Some(Duration::ZERO) {
+            self.finder.search(self.settings.found_order, false);
+        }
+        let changed = self.finder.poll(self.settings.found_order);
+        if was != Status::Ready && self.finder.status == Status::Ready {
+            self.set_background(self.settings.keeps_in_tray);
+            self.set_hotkey(self.settings.hotkey.clone());
+        }
+        changed
+    }
+
+    /// Goes to the search page, or back to what uses the space.
+    pub fn open_finder(&mut self, is_open: bool) {
+        if is_open && self.finder.status == Status::Elsewhere && pipe::show() {
+            return;
+        }
+        if is_open && matches!(self.finder.status, Status::Elsewhere) {
+            self.finder.status = Status::Missing;
+            self.finder.start();
+        }
+        if is_open && self.finder.is_open && self.finder.shared.is_shown.load(Ordering::Relaxed) {
+            self.focus = Some(FIELD);
+            return;
+        }
+        self.finder.is_open = is_open;
+        self.settings.starts_with_search = is_open;
+        if !is_open {
+            self.finder.hide();
+            self.focus_list();
+            return;
+        }
+        self.finder.set_shown(true);
+        self.finder.numbering = self.finder.live().map_or(0, |live| live.read().numbering);
+        if self.finder.status == Status::Missing && self.finder.setup.is_none() {
+            self.finder.open_setup();
+        }
+        self.focus = Some(FIELD);
+        self.search_everything();
+    }
+
+    pub fn sort_found(&mut self, name: &str, dir: SortDir) {
+        let by = [SortBy::Path, SortBy::Size, SortBy::Modified, SortBy::Extension].into_iter().find(|by| column(*by) == name).unwrap_or(SortBy::Name);
+        // The first click on a number asks for the largest or the newest.
+        let starts_high = by != self.settings.found_order.by && matches!(by, SortBy::Size | SortBy::Modified);
+        let order = Order { by, is_descending: starts_high || dir == SortDir::Descending };
+        self.settings.found_order = order;
+        self.finder.table.set_sort(column(by), direction(order));
+        self.finder.search(order, false);
+        self.finder.is_new = true;
+    }
+
+    pub fn ask_to_remove_found(&mut self) {
+        self.finder.confirming = self.finder.removal();
+        if self.finder.confirming.is_some() {
+            self.focus = Some(REMOVE_BUTTON);
+        }
+    }
+
+    pub fn cancel_removing_found(&mut self) {
+        self.finder.confirming = None;
+        self.focus = Some(TABLE);
+    }
+
+    pub fn remove_found(&mut self) {
+        self.focus = Some(TABLE);
+        let Some(Removal { paths, .. }) = self.finder.confirming.take() else { return };
+        self.run_action(move || {
+            // The answer goes by what is on the disk afterwards, because Windows may move some and refuse others.
+            let _ = actions::trash(&paths);
+            let stayed: Vec<&PathBuf> = paths.iter().filter(|path| path.symlink_metadata().is_ok()).collect();
+            let who = match stayed.as_slice() {
+                [] => return Ok(()),
+                [one] => name_of(one),
+                several => format!("{} of {} items", several.len(), paths.len()),
+            };
+            Err(format!("{who} could not be moved to the {BIN}. A program may still use it, or it takes administrator rights."))
+        });
+    }
+
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use blood_tree_engine::index::{Excluded, Source, Volume};
+    use blood_tree_engine::scan::Tree;
+
+    use super::keeping::{follow, teller};
+    use super::*;
+
+    /// Lists a folder as if it were a drive, and follows the real drive it is on.
+    fn listing(root: &Path) -> (State, Arc<Live>) {
+        let volume = Volume::at_end(root.display().to_string()).expect("Windows keeps a journal of this drive");
+        let source = Source { volume, tree: Tree::scan(root, |_| true).unwrap() };
+        let live = Arc::new(Live::new(Index::new(vec![source], |_, _| false), Excluded::default(), root.join("index")));
+        let mut state = State::new();
+        state.finder.shared.set_live(Some(live.clone()));
+        state.finder.status = Status::Ready;
+        state.open_finder(true);
+        let (follower, shared, send) = (live.clone(), state.finder.shared.clone(), state.finder.sender());
+        std::thread::spawn(move || follow(&follower, &shared, send));
+        (state, live)
+    }
+
+    fn wait(state: &mut State, what: &str, is_done: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !is_done(state) {
+            assert!(Instant::now() < deadline, "{what}");
+            state.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_file_while_the_list_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = PathBuf::from(root.display().to_string().trim_start_matches(r"\\?\"));
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        for name in ["b.txt", "c.txt", "d.txt"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let (mut state, live) = listing(&root);
+        state.finder.text = TextEdit::new(".txt");
+        state.search_everything();
+        wait(&mut state, "the files are found", |s| s.finder.total == 3);
+        state.finder.press_row("1", Mods::NONE);
+        state.finder.table.select("1");
+        assert_eq!(state.finder.selected_paths(), [folder.join("c.txt")]);
+
+        // Writing the index gives every item a new number.
+        fs::write(folder.join("a.txt"), b"a").unwrap();
+        wait(&mut state, "a new file is listed", |s| s.finder.total == 4);
+        live.save_with(&teller(&state.finder.shared, state.finder.sender())).unwrap();
+        fs::write(folder.join("a2.txt"), b"a").unwrap();
+        wait(&mut state, "another file is listed", |s| s.finder.total == 5);
+        assert_eq!(state.finder.selected_paths(), [folder.join("c.txt")]);
+        assert_eq!(state.finder.table.cursor(), Some("3"));
+
+        fs::remove_file(folder.join("c.txt")).unwrap();
+        wait(&mut state, "the file is gone from the list", |s| s.finder.total == 4);
+        assert!(state.finder.selection.is_empty() && state.finder.table.cursor().is_none());
+        live.stop();
+    }
+}

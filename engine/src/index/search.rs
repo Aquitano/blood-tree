@@ -1,0 +1,549 @@
+//! Answers queries from the live index.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use super::names::{NameId, Reader, folded};
+use super::folders::Place;
+use super::{Index, Info, ItemId, NO_SLOT, Slot, VOLUME_SHIFT};
+use crate::kind::extension;
+use crate::names::{Needle, fold};
+use crate::query::{Bounds, Children, Expr, Pattern, Query, Test, file_contains, utf16_len};
+use crate::scan::Flags;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    #[default]
+    Name,
+    Path,
+    Size,
+    Modified,
+    Extension,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Order {
+    pub by: SortBy,
+    pub is_descending: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct Found {
+    /// At most as many as asked for.
+    pub ids: Vec<ItemId>,
+    pub total: usize,
+}
+
+/// One bit per file number, for each volume.
+#[derive(Default)]
+struct SlotSet(Vec<Vec<u64>>);
+
+impl SlotSet {
+    fn from_slots(slots: impl Iterator<Item = Slot>) -> SlotSet {
+        let mut set = SlotSet::default();
+        for slot in slots {
+            let (volume, number) = ((slot >> VOLUME_SHIFT) as usize, slot & ((1 << VOLUME_SHIFT) - 1));
+            set.0.resize_with(set.0.len().max(volume + 1), Vec::new);
+            let (bits, word) = (&mut set.0[volume], number as usize / 64);
+            if bits.len() <= word {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= 1 << (number % 64);
+        }
+        set
+    }
+
+    fn has(&self, slot: Slot) -> bool {
+        let number = slot & ((1 << VOLUME_SHIFT) - 1);
+        let word = self.0.get((slot >> VOLUME_SHIFT) as usize).and_then(|bits| bits.get(number as usize / 64));
+        word.is_some_and(|word| word >> (number % 64) & 1 != 0)
+    }
+}
+
+/// One bit per item.
+struct ItemSet(Vec<u64>);
+
+impl ItemSet {
+    fn new(count: usize, is_in: impl Fn(ItemId) -> bool + Sync) -> ItemSet {
+        let word = |at: usize| (at * 64..count.min(at * 64 + 64)).filter(|&id| is_in(id as u32)).fold(0, |bits, id| bits | 1 << (id % 64));
+        ItemSet((0..count.div_ceil(64)).into_par_iter().with_min_len(512).map(word).collect())
+    }
+
+    fn from_ids(count: usize, ids: impl ParallelIterator<Item = ItemId>) -> ItemSet {
+        let words: Vec<AtomicU64> = (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        ids.for_each(|id| {
+            words[id as usize / 64].fetch_or(1 << (id % 64), Relaxed);
+        });
+        ItemSet(words.into_iter().map(AtomicU64::into_inner).collect())
+    }
+
+    fn has(&self, id: ItemId) -> bool {
+        self.0[id as usize / 64] >> (id % 64) & 1 != 0
+    }
+}
+
+/// A test with everything looked up that does not depend on the single item.
+enum Leaf<'q> {
+    /// The item's name and numbers are enough.
+    Own(&'q Test),
+    /// In one of these folders.
+    In(SlotSet),
+    /// In one of the folders `inside`, or its own name ends the path.
+    Path { inside: SlotSet, end: Pattern, above: Option<SlotSet> },
+    /// Needs the path written out. The paths of all folders are there when many items have to be looked at.
+    PathText(&'q Pattern, Option<Vec<String>>),
+    /// With the length of every folder's path.
+    PathLength(&'q Bounds, Vec<u32>),
+    /// With the depth of every folder.
+    Depth(&'q Bounds, Vec<u32>),
+    Parent(Option<Slot>),
+    Items(ItemSet),
+    Content(&'q str, bool),
+}
+
+impl Index {
+    /// Finds everything that matches, in the given order. `stop` makes it return early with nothing.
+    pub fn search(&self, query: &Query, order: Order, limit: usize, stop: &AtomicBool) -> Found {
+        let mut ids = if query.is_empty() { self.everything() } else { self.matching(query, stop) };
+        if stop.load(Relaxed) {
+            return Found::default();
+        }
+        let total = ids.len();
+        self.sort(&mut ids, order, limit);
+        Found { ids, total }
+    }
+
+    fn everything(&self) -> Vec<ItemId> {
+        let is_left = |&id: &ItemId| self.gone == 0 || !self.is_gone(id);
+        let sorted = (0..self.sorted_len()).into_par_iter().filter(is_left).collect();
+        self.with_recent(sorted, (self.sorted_len()..self.all_ids().end).filter(is_left).collect())
+    }
+
+    fn matching(&self, query: &Query, stop: &AtomicBool) -> Vec<ItemId> {
+        let needles = query.needles();
+        let plan = query.expr.map(&mut |test| self.prepare(test, needles.is_some()));
+        // Without a test of the name there is no need to read any.
+        let is_blind = needles.is_none() && !plan.any(&|leaf| matches!(leaf, Leaf::Path { .. } | Leaf::PathText(..) | Leaf::PathLength(..)) || matches!(leaf, Leaf::Own(test) if test.needs_name()));
+        let sorted: Vec<Vec<ItemId>> = self
+            .names
+            .runs()
+            .map(|run| {
+                let mut found = Vec::new();
+                match &needles {
+                    _ if stop.load(Relaxed) => {}
+                    None if is_blind => {
+                        let names = self.names.ids_of(&run);
+                        let items = self.first[names.start as usize]..self.first[names.end as usize];
+                        found.extend(items.filter(|&id| !stop.load(Relaxed) && self.is_match(&plan, query, id, "", "")));
+                    }
+                    None => self.check(&plan, query, self.names.ids_of(&run), stop, &mut found),
+                    Some((needles, true)) => {
+                        let names = self.names.search(&run, needles);
+                        found.reserve(names.len());
+                        names.into_iter().for_each(|name| found.extend(self.first[name as usize]..self.first[name as usize + 1]));
+                    }
+                    Some((needles, false)) => self.check(&plan, query, self.names.search(&run, needles).into_iter(), stop, &mut found),
+                }
+                if self.gone > 0 {
+                    found.retain(|&id| !self.is_gone(id));
+                }
+                found
+            })
+            .collect();
+
+        let recent: Vec<ItemId> = (self.sorted_len()..self.all_ids().end)
+            .into_par_iter()
+            .with_min_len(1024)
+            .filter(|&id| !self.is_gone(id) && !stop.load(Relaxed))
+            .filter(|&id| {
+                let name = self.name(id);
+                self.is_match(&plan, query, id, name, &folded(name))
+            })
+            .collect();
+        self.with_recent(sorted.concat(), recent)
+    }
+
+    fn check(&self, plan: &Expr<Leaf>, query: &Query, names: impl Iterator<Item = NameId>, stop: &AtomicBool, found: &mut Vec<ItemId>) {
+        let mut reader = Reader::new(&self.names);
+        for id in names {
+            let (name, folded) = reader.read(id);
+            let on_name = plan.check(&mut |leaf| if let Leaf::Own(test) = leaf { test.on_name(name, folded) } else { None });
+            let items = self.first[id as usize]..self.first[id as usize + 1];
+            match on_name {
+                Some(false) => {}
+                Some(true) => found.extend(items),
+                None => found.extend(items.filter(|&id| !stop.load(Relaxed) && self.is_match(plan, query, id, name, folded))),
+            }
+        }
+    }
+
+    fn is_match(&self, plan: &Expr<Leaf>, query: &Query, id: ItemId, name: &str, folded: &str) -> bool {
+        let Info { parent, size, modified, flags } = self.info(id);
+        let of_folder = |all: &[u32]| self.item_at(parent).and_then(|up| self.folders().place(up)).map_or(0, |place| all[place as usize].into());
+        let on_item = |leaf: &Leaf| match leaf {
+            Leaf::Own(test) => test.on_name(name, folded).or_else(|| test.on_info(size, modified, flags, &query.zone)).unwrap_or(false),
+            Leaf::In(inside) => inside.has(parent),
+            Leaf::Path { inside, end, above } => {
+                inside.has(parent) || (end.matches(name, folded) && above.as_ref().is_none_or(|above| above.has(parent)))
+            }
+            Leaf::PathText(pattern, folders) => {
+                let folder = folders.as_ref().and_then(|folders| Some(&folders[self.folders().place(self.parent(id)?)? as usize]));
+                let path = folder.map_or_else(|| self.path(id), |folder| [folder, name].concat());
+                pattern.matches(&path, &fold(&path))
+            }
+            Leaf::PathLength(bounds, folders) => bounds.contains(&(of_folder(folders) + utf16_len(name))),
+            Leaf::Depth(bounds, folders) => bounds.contains(&of_folder(folders)),
+            Leaf::Parent(slot) => *slot == Some(parent),
+            Leaf::Items(items) => items.has(id),
+            Leaf::Content(text, case) => !flags.has(Flags::DIR) && !flags.has(Flags::OFFLINE) && file_contains(Path::new(&self.path(id)), text, *case),
+        };
+        plan.check(&mut |leaf| Some(on_item(leaf))) == Some(true)
+    }
+
+    fn prepare<'q>(&self, test: &'q Test, is_narrow: bool) -> Leaf<'q> {
+        let count = self.all_ids().end as usize;
+        match test {
+            Test::Path(Pattern::Text(needle)) => self.path_leaf(str::from_utf8(needle.bytes()).unwrap_or_default()),
+            Test::Path(pattern) => Leaf::PathText(pattern, (!is_narrow).then(|| self.folder_paths())),
+            Test::Inside(needle) => Leaf::In(self.folders_with(str::from_utf8(needle.bytes()).unwrap_or_default())),
+            Test::PathLength(bounds) => Leaf::PathLength(bounds, self.pass_down(0, |name| utf16_len(name) as u32 + 1, |above, own| above + own)),
+            Test::Depth(bounds) => Leaf::Depth(bounds, self.pass_down(0, |_| 1, |above, own| above + own)),
+            Test::Parent(path) => Leaf::Parent(self.find_folder(path)),
+            Test::Content { text, case } => Leaf::Content(text, *case),
+            Test::Child(Pattern::Text(needle)) if !needle.is_empty() => {
+                Leaf::Items(ItemSet::from_ids(count, self.named(needle).into_par_iter().filter_map(|id| self.parent(id))))
+            }
+            Test::Child(pattern) => {
+                let holds = |id: &ItemId| !self.is_gone(*id) && pattern.matches(self.name(*id), &folded(self.name(*id)));
+                Leaf::Items(ItemSet::from_ids(count, self.par_ids().filter(holds).filter_map(|id| self.parent(id))))
+            }
+            Test::ChildCount(which, bounds) => {
+                let counts = self.child_counts(*which);
+                Leaf::Items(ItemSet::new(count, |id| self.is_dir(id) && bounds.contains(&counts[id as usize].load(Relaxed).into())))
+            }
+            Test::Empty { folder: true } => {
+                let counts = self.child_counts(Children::All);
+                let is_folder = |id| self.is_dir(id) && !self.flags(id).has(Flags::LINK) && !self.flags(id).has(Flags::UNREADABLE);
+                Leaf::Items(ItemSet::new(count, |id| is_folder(id) && counts[id as usize].load(Relaxed) == 0))
+            }
+            Test::SameName => {
+                // Names that differ only in case lie next to each other, but the recent ones are apart.
+                Leaf::Items(self.repeated(&self.everything(), |a, b| self.name(a).eq_ignore_ascii_case(self.name(b))))
+            }
+            Test::SameSize => {
+                let mut all: Vec<ItemId> = self.par_ids().filter(|&id| !self.is_gone(id) && !self.is_dir(id)).collect();
+                self.sort(&mut all, Order { by: SortBy::Size, is_descending: false }, usize::MAX);
+                Leaf::Items(self.repeated(&all, |a, b| self.info(a).size == self.info(b).size))
+            }
+            // The index does not know the size on disk.
+            _ => Leaf::Own(test),
+        }
+    }
+
+    fn par_ids(&self) -> impl IndexedParallelIterator<Item = ItemId> {
+        self.all_ids().into_par_iter()
+    }
+
+    /// The items that equal a neighbour in `sorted`.
+    fn repeated(&self, sorted: &[ItemId], is_same: impl Fn(ItemId, ItemId) -> bool + Sync) -> ItemSet {
+        let pairs = sorted.par_windows(2).filter(|pair| is_same(pair[0], pair[1])).flat_map_iter(|pair| [pair[0], pair[1]]);
+        ItemSet::from_ids(self.all_ids().end as usize, pairs)
+    }
+
+    fn child_counts(&self, which: Children) -> Vec<AtomicU32> {
+        let counts: Vec<AtomicU32> = self.all_ids().map(|_| AtomicU32::new(0)).collect();
+        let is_counted = |id: &ItemId| !self.is_gone(*id) && (which == Children::All || self.is_dir(*id) == (which == Children::Folders));
+        self.par_ids().filter(is_counted).filter_map(|id| self.parent(id)).for_each(|up| {
+            counts[up as usize].fetch_add(1, Relaxed);
+        });
+        counts
+    }
+
+    /// Works something out for every folder from its name and what its parent has, in the order of their places.
+    fn pass_down<N: Send, T>(&self, root: T, own: impl Fn(&str) -> N + Sync, join: impl Fn(&T, N) -> T) -> Vec<T> {
+        let folders = self.folders();
+        let own = |place| self.item_at(folders.slot_at(place)).map(|id| own(self.name(id))).expect("a listed folder is there");
+        let own: Vec<N> = (0..folders.len() as u32).into_par_iter().map(own).collect();
+        let mut all: Vec<T> = Vec::with_capacity(folders.len());
+        // The folders that the current one is in.
+        let mut open: Vec<Place> = Vec::new();
+        for (place, own) in own.into_iter().enumerate() {
+            while open.pop_if(|up| folders.end(*up) <= place as Place).is_some() {}
+            all.push(join(open.last().map_or(&root, |&up| &all[up as usize]), own));
+            open.push(place as Place);
+        }
+        all
+    }
+
+    /// Every folder's path with a separator at the end.
+    fn folder_paths(&self) -> Vec<String> {
+        self.pass_down(String::new(), |name| format!("{name}\\"), |above, name| [above, name.as_str()].concat())
+    }
+
+    fn slot_of_child(&self, parent: Option<Slot>, name: &str) -> Option<Slot> {
+        let wanted = fold(name);
+        let is_child = |id: &ItemId| self.parent_slot(*id) == parent.unwrap_or(NO_SLOT) && self.is_dir(*id);
+        self.named(&Needle::new(&wanted, true, true)).into_iter().find(is_child).and_then(|id| self.folders().slot(id))
+    }
+
+    pub fn find_folder(&self, path: &str) -> Option<Slot> {
+        path.split('\\').filter(|part| !part.is_empty()).try_fold(None, |parent, name| self.slot_of_child(parent, name).map(Some)).flatten()
+    }
+
+    /// Items whose name holds the needle.
+    fn named(&self, needle: &Needle) -> Vec<ItemId> {
+        let items = |name: NameId| self.first[name as usize]..self.first[name as usize + 1];
+        let mut ids: Vec<ItemId> = self.names.runs().flat_map_iter(|run| self.names.search(&run, std::slice::from_ref(needle)).into_iter().flat_map(items)).collect();
+        ids.extend((self.sorted_len()..self.all_ids().end).filter(|&id| needle.is_in(&folded(self.name(id)))));
+        ids.retain(|&id| !self.is_gone(id));
+        ids
+    }
+
+    /// Folders whose path ends with these names. Only the last part of the first name has to match.
+    fn folders_at(&self, names: &[&str]) -> Vec<ItemId> {
+        let Some((last, above)) = names.split_last() else { return Vec::new() };
+        let mut found = if last.is_empty() { self.par_ids().filter(|&id| !self.is_gone(id)).collect() } else { self.named(&Needle::new(last, !above.is_empty(), true)) };
+        found.retain(|&id| {
+            let mut folder = Some(id);
+            self.is_dir(id)
+                && above.iter().enumerate().rev().all(|(at, name)| {
+                    folder = folder.and_then(|id| self.parent(id));
+                    folder.is_some_and(|id| if at == 0 { fold(self.name(id)).ends_with(name) } else { fold(self.name(id)) == *name })
+                })
+        });
+        found
+    }
+
+    /// A path term without the need to write out a single path.
+    fn path_leaf<'q>(&self, text: &str) -> Leaf<'q> {
+        let names: Vec<&str> = text.split('\\').collect();
+        let (last, above) = names.split_last().expect("splitting always gives a part");
+        if last.is_empty() {
+            return Leaf::In(self.inside(&self.folders_at(above)));
+        }
+        let needle = Needle::new(last, !above.is_empty(), false);
+        let above = (!above.is_empty()).then(|| self.only(&self.folders_at(above)));
+        let mut ends = self.named(&needle);
+        ends.retain(|&id| self.is_dir(id) && above.as_ref().is_none_or(|above| above.has(self.parent_slot(id))));
+        Leaf::Path { inside: self.inside(&ends), end: Pattern::Text(needle), above }
+    }
+
+    /// The folders whose path, written with a separator at the end, holds the text.
+    fn folders_with(&self, text: &str) -> SlotSet {
+        match self.path_leaf(text) {
+            Leaf::In(inside) | Leaf::Path { inside, .. } => inside,
+            _ => unreachable!("a path term becomes one of these"),
+        }
+    }
+
+    fn only(&self, folders: &[ItemId]) -> SlotSet {
+        SlotSet::from_slots(folders.iter().filter_map(|&id| self.folders().slot(id)))
+    }
+
+    /// The given folders and all folders below them.
+    fn inside(&self, folders: &[ItemId]) -> SlotSet {
+        let mut places: Vec<ItemId> = folders.to_vec();
+        places.sort_unstable_by_key(|&id| self.folders().place(id));
+        let mut end = 0;
+        // A folder below the one before is already in.
+        places.retain(|&id| {
+            let Some(place) = self.folders().place(id).filter(|&place| place >= end) else { return false };
+            end = place + self.folders().below(id).len() as u32;
+            true
+        });
+        SlotSet::from_slots(places.iter().flat_map(|&id| self.folders().below(id)).copied())
+    }
+
+    /// Puts the recent items between the sorted ones.
+    pub(super) fn with_recent(&self, sorted: Vec<ItemId>, mut recent: Vec<ItemId>) -> Vec<ItemId> {
+        if recent.is_empty() {
+            return sorted;
+        }
+        self.sort_recent(&mut recent);
+        let mut all = Vec::with_capacity(sorted.len() + recent.len());
+        let mut from = 0;
+        for id in recent {
+            let place = self.places[(id - self.sorted_len()) as usize];
+            let to = from + sorted[from..].partition_point(|&id| id < place);
+            all.extend_from_slice(&sorted[from..to]);
+            all.push(id);
+            from = to;
+        }
+        all.extend_from_slice(&sorted[from..]);
+        all
+    }
+
+    /// Takes ids in the order of their names, which also settles ties.
+    fn sort(&self, ids: &mut Vec<ItemId>, order: Order, limit: usize) {
+        let keyed = |key: &(dyn Fn(ItemId) -> u32 + Sync)| -> Vec<u64> {
+            let key = |(at, &id)| {
+                let key = if order.is_descending { !key(id) } else { key(id) };
+                u64::from(key) << 32 | at as u64
+            };
+            ids.par_iter().enumerate().map(key).collect()
+        };
+        // The key in the upper half and the place in `ids` in the lower one.
+        let mut keys = match order.by {
+            SortBy::Name => {
+                if order.is_descending {
+                    ids.reverse();
+                }
+                ids.truncate(limit);
+                return;
+            }
+            SortBy::Path => {
+                let folders = self.folders();
+                keyed(&|id| self.parent(id).and_then(|up| folders.place(up)).map_or(0, |place| place + 1))
+            }
+            SortBy::Size => keyed(&|id| self.info(id).size.try_into().unwrap_or(u32::MAX)),
+            SortBy::Modified => keyed(&|id| self.info(id).modified),
+            SortBy::Extension => {
+                let of = |id: ItemId| if self.is_dir(id) { "" } else { extension(self.name(id)) };
+                let distinct = |some: &[ItemId]| some.iter().map(|&id| of(id)).collect::<HashSet<&str>>();
+                let all = ids.par_chunks(1 << 14).map(distinct).reduce(HashSet::new, |a, b| if a.len() < b.len() { &b | &a } else { &a | &b });
+                let lowercase = |text: &&str| text.to_ascii_lowercase();
+                let mut sorted: Vec<&str> = all.into_iter().collect();
+                sorted.par_sort_by_cached_key(lowercase);
+                let mut places = HashMap::new();
+                let mut place = 0;
+                for (at, text) in sorted.iter().enumerate() {
+                    place += u32::from(at > 0 && !text.eq_ignore_ascii_case(sorted[at - 1]));
+                    places.insert(*text, place);
+                }
+                keyed(&|id| places[of(id)])
+            }
+        };
+        if limit < keys.len() / 16 {
+            let smallest = |some: &mut [u64]| {
+                let count = limit.min(some.len());
+                if count > 0 && count < some.len() {
+                    some.select_nth_unstable(count - 1);
+                }
+                some[..count].to_vec()
+            };
+            // All that share the largest key are needed, because the size alone puts them in order.
+            let has_large = order.by == SortBy::Size && order.is_descending;
+            let large = if has_large { keys.par_iter().filter(|&&key| key >> 32 == 0).count() } else { 0 };
+            if large <= limit {
+                keys = keys.par_chunks_mut(1 << 16).map(smallest).collect::<Vec<_>>().concat();
+            }
+        }
+        keys.par_sort_unstable();
+        let mut sorted: Vec<ItemId> = keys.into_iter().map(|key| ids[key as u32 as usize]).collect();
+        if order.by == SortBy::Size {
+            let is_large = |id: &ItemId| self.info(*id).size >= u32::MAX.into();
+            if order.is_descending {
+                let count = sorted.partition_point(is_large);
+                sorted[..count].sort_by_key(|&id| Reverse(self.info(id).size));
+            } else {
+                let count = sorted.partition_point(|id| !is_large(id));
+                sorted[count..].sort_by_key(|&id| self.info(id).size);
+            }
+        }
+        sorted.truncate(limit);
+        *ids = sorted;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::super::change::Link;
+    use super::super::{Source, Volume};
+    use super::*;
+    use crate::import::sample_tree;
+    use crate::query::Dialect;
+    use crate::report::Report;
+
+    /// The sizes, names and dates repeat with different periods, so that every query finds something.
+    fn rows() -> String {
+        let folders = [r"C:\src", r"C:\src\app", r"C:\src\app\Über", r"C:\docs", r"C:\docs\src", r"C:\big one"];
+        let names = ["main.rs", "Main.RS", "readme.md", "Übersicht.txt", "a.b.c", "noext", "img_12.png", "img_9.png", "x"];
+        let row = |i: usize| {
+            let size = if i.is_multiple_of(29) { 5 << 30 | i } else { i * 37 % 4999 % 2000 };
+            let name = if i < 18 { names[i % 9].to_owned() } else { format!("{}{i}", names[i % 9]) };
+            format!("\"{}\\{name}\",{size},0,2026/{:02}/11 00:00:{:02},{},0,0", folders[i % 6], i % 12 + 1, i % 60, 32 + i % 3)
+        };
+        (0..300).map(row).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>().join("\n")
+    }
+
+    fn index() -> Index {
+        Index::new(vec![Source { volume: Volume { name: "C:".to_owned(), journal: 0, next: 0 }, tree: sample_tree(&rows()) }], |_, _| false)
+    }
+
+    fn find(index: &Index, query: &str, by: SortBy, is_descending: bool, limit: usize) -> Vec<String> {
+        let query = Query::parse_for(Dialect::Live, query, SystemTime::now()).unwrap();
+        index.search(&query, Order { by, is_descending }, limit, &AtomicBool::new(false)).ids.into_iter().map(|id| index.path(id)).collect()
+    }
+
+    #[test]
+    fn finds_the_same_as_a_search_through_a_scan() {
+        let report = Report::new(sample_tree(&rows()));
+        let index = index();
+        for query in [
+            "main", "MAIN", "über", "uber txt", "*.rs", "img_*", "i?g*", "a|x", "<a|x> !main", "ext:rs,md", "kind:image", "size:>2k", "size:gigantic", "src\\", "src\\app",
+            r"C:\src\ main", r"\app\", r"\docs", "path:src", "path:uber\\readme", r"path:**src**\**.rs", "in:src", r"in:C:\docs", "case:Main", "ww:main", "startwith:img",
+            "regex:^img_\\d+", r"regex:app\\.*rs", "dm:march", "attrib:h", "len:>9", "pathlen:>20", "depth:3", "*.", "file:x", "folder:src", "!file:", "one",
+        ] {
+            let query = if query.starts_with("regex:app") { query.to_owned() } else { query.replace("\\\\", "\\") };
+            let scan = Query::parse(&query, SystemTime::now()).unwrap();
+            let mut expected: Vec<String> = report.search(&scan, usize::MAX).ids.iter().map(|&id| report.tree.path(id).display().to_string()).collect();
+            let mut found = find(&index, &query, SortBy::Name, false, usize::MAX);
+            // A scan lists what is in its root. It also reads `src\` as the folder itself, as WizTree does.
+            found.retain(|path| path != r"C:\");
+            let is_folder_itself = |path: &String| query.ends_with('\\') && path.to_lowercase().ends_with(query.trim_end_matches('\\'));
+            expected.retain(|path| !is_folder_itself(path) || found.contains(path));
+            expected.sort();
+            found.sort();
+            assert!(!found.is_empty(), "{query} finds nothing");
+            assert_eq!(found, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn relations_between_items() {
+        let index = index();
+        assert_eq!(find(&index, r"parent:c:\DOCS folder:", SortBy::Name, false, 9), [r"C:\docs\src"]);
+        assert_eq!(find(&index, "child:app", SortBy::Name, false, 9), [r"C:\src"]);
+        assert_eq!(find(&index, "childfoldercount:3 | childfoldercount:1", SortBy::Path, false, 9), [r"C:\", r"C:\docs", r"C:\src", r"C:\src\app"]);
+        assert_eq!(find(&index, "dupe: folder:", SortBy::Path, false, 9), [r"C:\src", r"C:\docs\src"]);
+        let same = find(&index, "sizedupe:", SortBy::Size, false, usize::MAX);
+        assert!(same.len() > 10 && same.len() < 300);
+        assert!(find(&index, r"C:\**.rs", SortBy::Name, false, 99).len() > find(&index, r"C:\*\*.rs", SortBy::Name, false, 99).len());
+    }
+
+    #[test]
+    fn every_order_holds_with_and_without_a_limit_and_with_recent_items() {
+        let mut index = index();
+        let src = index.find_folder(r"C:\src").unwrap();
+        for (i, name) in ["aaa.rs", "main 2.rs", "zzz.rs", "b new folder"].into_iter().enumerate() {
+            let flags = if name.contains("folder") { Flags::DIR } else { Flags::default() };
+            index.update(9000 + i as u32, &[Link { parent: src, name }], 5 << 31, 77, flags);
+        }
+        index.update(9100, &[Link { parent: 9003, name: "in it" }], 1, 1, Flags::default());
+        let info = |path: &String| {
+            let id = index.all_ids().find(|&id| index.path(id) == *path).unwrap();
+            (index.info(id), index.name(id).to_owned())
+        };
+        for descending in [false, true] {
+            let all = |by| find(&index, "", by, descending, usize::MAX);
+            let is_ordered = |ordered: bool, by| assert!(ordered, "{by:?} {descending}");
+            let ordered = |a: std::cmp::Ordering| if descending { a.is_ge() } else { a.is_le() };
+            is_ordered(all(SortBy::Size).is_sorted_by(|a, b| ordered(info(a).0.size.cmp(&info(b).0.size))), SortBy::Size);
+            is_ordered(all(SortBy::Modified).is_sorted_by(|a, b| ordered(info(a).0.modified.cmp(&info(b).0.modified))), SortBy::Modified);
+            is_ordered(all(SortBy::Name).is_sorted_by(|a, b| ordered(super::super::names::compare(&info(a).1, &info(b).1))), SortBy::Name);
+            for by in [SortBy::Name, SortBy::Path, SortBy::Size, SortBy::Modified, SortBy::Extension] {
+                assert_eq!(find(&index, "", by, descending, 7), all(by)[..7], "{by:?} {descending}");
+                assert_eq!(all(by).len(), index.len());
+            }
+        }
+        assert_eq!(find(&index, r"src\b", SortBy::Path, false, 9), [r"C:\src\b new folder", r"C:\src\b new folder\in it"]);
+    }
+}

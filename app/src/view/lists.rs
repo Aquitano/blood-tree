@@ -8,7 +8,7 @@ use blood_tree_engine::duplicates::MatchBy;
 use blood_tree_engine::kind::Kind;
 use blood_tree_engine::scan::{Flags, NodeId, ROOT, Tree};
 use blood_tree_engine::snapshot::ChangeKind;
-use rune::{Align, Anim, Color, El, Tx, col, el, icon, row, spacer, text};
+use rune::{Align, Anim, Color, DragItem, El, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Cell, Kit, SegmentedControl, Table, TableColumn, TableRowNesting};
 
 use crate::format::{bytes, change, count, counted, date, percent};
@@ -29,30 +29,42 @@ struct RowLook {
     selected: Color,
     hovered: Color,
     focus: Color,
+    surface: Color,
 }
 
 impl RowLook {
     fn new(k: &Kit) -> RowLook {
         let style = theme::table(k);
-        RowLook { selected: style.selected, hovered: style.stripe.mix(style.selected, 0.5), focus: k.c.text_base.alpha(0.45) }
+        RowLook { selected: style.selected, hovered: style.stripe.mix(style.selected, 0.5), focus: k.c.text_base.alpha(0.45), surface: k.c.page }
     }
 
     fn item(self, s: &State, id: NodeId, key: &str, el: El) -> El {
         let selection = s.selection();
         let is_selected = selection.contains(id);
         let (fill, hovered) = if is_selected { (self.selected, self.selected) } else { (Color::TRANSPARENT, self.hovered) };
-        let el = self.group(key, el).fill(fill).hover(hovered).hover_motion(Anim::INSTANT, Anim::INSTANT);
+        let el = draggable(self.menu(key, el), is_selected && selection.len() > 1, self.surface).fill(fill).hover(hovered).hover_motion(Anim::INSTANT, Anim::INSTANT);
         // Shows where the keyboard is when the selection alone does not.
         if selection.current() == Some(id) && selection.only() != Some(id) { el.outline(1.0, -1.0, self.focus) } else { el }
     }
 
     fn group(self, key: &str, el: El) -> El {
+        self.menu(key, el).press_on_down()
+    }
+
+    fn menu(self, key: &str, el: El) -> El {
         let key = key.to_owned();
-        el.press_on_down().on_secondary_press(move |s: &mut State, at, tx| {
+        el.on_secondary_press(move |s: &mut State, at, tx| {
             s.aim_at_row(&key);
             super::open_item_menu(s, at, tx);
         })
     }
+}
+
+/// Lets a row take the selected files along to other programs. Like in Explorer, pressing one of several
+/// selected rows keeps them all until the button comes up, because a drag may follow.
+pub fn draggable(el: El, is_one_of_several: bool, surface: Color) -> El {
+    let el = if is_one_of_several { el } else { el.press_on_down() };
+    el.drag_out(move |s: &State| Some(s.selected_paths().into_iter().fold(DragItem::new().allow_move().opaque(surface), DragItem::file)))
 }
 
 /// Enter or a double click on an item. Two quick clicks with Ctrl or Shift only select.
@@ -163,7 +175,7 @@ fn parent_path(tree: &Tree, id: NodeId) -> String {
     names.join(std::path::MAIN_SEPARATOR_STR)
 }
 
-fn path_cell(path: String, k: &Kit) -> Cell {
+pub fn path_cell(path: String, k: &Kit) -> Cell {
     Cell::el(row().grow(1.0).min_w(0.0).child(text(path).font(k.ty.ui).color(k.c.text_muted).truncate_middle()))
 }
 

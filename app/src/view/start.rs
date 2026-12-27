@@ -6,6 +6,7 @@ use blood_tree_engine::volumes::{Volume, VolumeKind};
 use rune::{El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, Kit, ScrollBar};
 
+use crate::finder;
 use crate::format::bytes;
 use crate::state::State;
 use crate::{icons, theme};
@@ -29,7 +30,8 @@ pub fn meter(share: f32, width: f32, height: f32, k: &Kit) -> El {
 
 pub fn view(s: &State, k: &Kit) -> El {
     const WIDTH: f32 = 620.0;
-    let mut page = col().key("start").w(WIDTH).child(text("Scan a drive").font(k.ty.body_medium).color(k.c.text_base).pb(8.0));
+    let mut page = col().key("start").w(WIDTH).children(finder::view::start_rows(k));
+    page = page.child(text("Scan a drive").font(k.ty.body_medium).color(k.c.text_base).pb(8.0));
     for (i, volume) in s.volumes.iter().enumerate().filter(|(_, v)| v.kind != VolumeKind::Optical) {
         page = page.child(super::line(k)).child(drive(volume, i, k));
     }

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
+use blood_tree_engine::index::Order;
 use rune::{ColorScheme, WindowPlacement};
 use rune_kit::SortDir;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,13 @@ pub struct Settings {
     pub folders_sort: Sort,
     pub files_sort: Sort,
     pub window: Option<Window>,
+    /// The page a new window opens with.
+    pub starts_with_search: bool,
+    pub found_order: Order,
+    /// Closing the window leaves the live index running, once there is one.
+    pub keeps_in_tray: bool,
+    /// Opens the search from anywhere.
+    pub hotkey: Option<String>,
 }
 
 impl Default for Settings {
@@ -37,6 +45,10 @@ impl Default for Settings {
             folders_sort: Sort::LARGEST_FIRST,
             files_sort: Sort::LARGEST_FIRST,
             window: None,
+            starts_with_search: false,
+            found_order: Order::default(),
+            keeps_in_tray: true,
+            hotkey: None,
         }
     }
 }
@@ -148,7 +160,7 @@ impl Settings {
         if let Some(file) = env::var_os("BLOOD_TREE_SETTINGS") {
             return Some(file.into());
         }
-        let is_check = env::args_os().any(|arg| arg.to_string_lossy().starts_with("--"));
+        let is_check = env::args_os().any(|arg| arg.to_string_lossy().starts_with("--") && arg != "--background");
         dirs::config_dir().filter(|_| !is_check).map(|folder| folder.join("blood-tree").join("settings.json"))
     }
 

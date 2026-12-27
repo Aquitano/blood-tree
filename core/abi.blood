@@ -8,6 +8,7 @@ namespace bloodtree
 priv shareable extern service Memory {
     fn address_of_bytes(@ptr of: [u8], @ptr same: [u8], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
     fn address_of_nodes(@ptr of: [Node], @ptr same: [Node], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn address_of_numbers(@ptr of: [u32], @ptr same: [u32], zero: u64) -> std.ffi.Ptr<u8> = "memmove";
 }
 
 /// `root` is UTF-8, in `\\?\` form on Windows. `threads` 0 picks a number that suits the disk.
@@ -52,6 +53,8 @@ pub struct View {
     pub node_count: u64
     pub names: u64
     pub name_bytes: u64
+    /// The NTFS file record number of every node, or 0 when there are none.
+    pub records: u64
     /// 1 when the tree came from the Master File Table.
     pub method: u32
 }
@@ -68,7 +71,9 @@ pub fn c_view(handle: u64, mut out: View) -> i32 {
 priv fn view_of(walk: Walk) -> View needs { Memory } {
     View {
         nodes: Memory.address_of_nodes(walk.nodes, walk.nodes, 0).raw(), node_count: walk.nodes.len(),
-        names: Memory.address_of_bytes(walk.names, walk.names, 0).raw(), name_bytes: walk.names.len(), method: if walk.from_mft { 1 } else { 0 },
+        names: Memory.address_of_bytes(walk.names, walk.names, 0).raw(), name_bytes: walk.names.len(),
+        records: if walk.records.is_empty() { 0 } else { Memory.address_of_numbers(walk.records, walk.records, 0).raw() },
+        method: if walk.from_mft { 1 } else { 0 },
     }
 }
 

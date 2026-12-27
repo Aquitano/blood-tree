@@ -75,6 +75,29 @@ impl From<By> for MatchBy {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SortKey {
+    Name,
+    Path,
+    Size,
+    Modified,
+    Extension,
+}
+
+#[cfg(windows)]
+impl From<SortKey> for blood_tree_engine::index::SortBy {
+    fn from(key: SortKey) -> Self {
+        match key {
+            SortKey::Name => Self::Name,
+            SortKey::Path => Self::Path,
+            SortKey::Size => Self::Size,
+            SortKey::Modified => Self::Modified,
+            SortKey::Extension => Self::Extension,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct Output {
     /// The file to write
@@ -103,6 +126,37 @@ Words: kind:video  ext:mp4,mkv  in:downloads  larger:1g  smaller:10k  older:1y  
 
 Spaces mean \"and\". Put the search in quotes so the shell leaves it alone.")]
     Find { query: String, path: Option<PathBuf> },
+    /// Search all drives at once in the live index, in milliseconds
+    #[cfg(windows)]
+    #[command(after_help = "\
+Terms: everything that find knows, and Everything's own:
+  ext:rs;toml  size:1mb..10mb  size:huge  dm:lastweek  dm:2026-12  path:src  case:Readme  ww:cat
+  parent:C:\\data  child:Cargo.toml  childcount:>1000  dupe:  sizedupe:  content:needle  <a | b> !c
+
+The first bt index asks for administrator rights once. After that nothing here needs them.")]
+    Search {
+        query: String,
+        #[arg(long, value_enum, default_value_t = SortKey::Name)]
+        sort: SortKey,
+        /// Z to A, largest first or newest first
+        #[arg(long)]
+        descending: bool,
+    },
+    /// Build the live index that search uses, or show how it is doing
+    #[cfg(windows)]
+    Index {
+        /// Drives such as C: [default: all built-in NTFS drives]
+        drives: Vec<String>,
+        /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out]
+        #[arg(long, value_name = "FOLDER")]
+        without: Vec<String>,
+        /// Read folder by folder, which takes a minute or more instead of seconds but asks for nothing
+        #[arg(long)]
+        no_admin: bool,
+        /// Only show how the index is doing
+        #[arg(long, conflicts_with_all = ["drives", "without", "no_admin"])]
+        status: bool,
+    },
     /// Add up space by file type
     Types { path: Option<PathBuf> },
     /// Find files that exist more than once

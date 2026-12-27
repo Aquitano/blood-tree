@@ -1,0 +1,58 @@
+namespace bloodtree
+
+test "both versions of journal records are read and broken ones end the list" {
+    let data: Vec<u8> = Vec.zeroed_u8(64 + 80 + 64)
+    data.put_u32_le(0, 64)
+    data.put_u16_le(4, 2)
+    data.put_u64_le(8, 100)
+    data.put_u64_le(16, 5)
+    data.put_u32_le(40, 0x100)
+    data.put_u32_le(52, 32)
+    data.put_u32_le(64, 80)
+    data.put_u16_le(68, 3)
+    data.put_u64_le(72, 200)
+    data.put_u64_le(88, 6)
+    data.put_u32_le(120, 0x200)
+    data.put_u32_le(132, 16)
+    data.put_u32_le(144, 9999)
+    let out: Vec<Change> = Vec.filled(9, Change { file: 0, parent: 0, reason: 0, attributes: 0 })
+    assert parse_changes(data, mut out) == 2
+    assert out[0].file == 100 && out[0].parent == 5 && out[0].reason == 0x100 && out[0].attributes == 32
+    assert out[1].file == 200 && out[1].parent == 6 && out[1].reason == 0x200 && out[1].attributes == 16
+}
+
+test "every name of a file is read with its folder" {
+    let list: Vec<u8> = Vec.zeroed_u8(80)
+    list.put_u32_le(4, 2)
+    list.put_u32_le(8, 32)
+    list.put_u64_le(16, 5 | (7u64 << 48))
+    list.put_u32_le(24, 2)
+    list.put_u16_le(28, 0x61)
+    list.put_u16_le(30, 0xE4)
+    list.put_u64_le(48, 24)
+    list.put_u32_le(56, 1)
+    list.put_u16_le(60, 0x62)
+    let out = Look { size: 0, modified: 0, flags: 0, links: 0, name_bytes: 0 }
+    let links: Vec<LinkAt> = Vec.filled(4, LinkAt { parent: 0, name_len: 0 })
+    let names: Vec<u8> = Vec.zeroed_u8(100)
+    assert read_links(list, mut out, mut links, mut names)
+    assert out.links == 2 && out.name_bytes == 4
+    assert links[0].parent == 5 && links[0].name_len == 3 && links[1].parent == 24 && links[1].name_len == 1
+    assert names[0..4].eq("aäb")
+    let short: Vec<u8> = Vec.zeroed_u8(3)
+    assert !read_links(list, mut out, mut links, mut short)
+}
+
+test "damaged lists of changes and names end where they stop making sense" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = Vec.zeroed_u8(8 * (1 + t.pick(30)))
+    for i in 0..data.len() { if t.pick(3) == 0 { data[i] = t.pick(256).to_u8() } }
+    for at in 0..data.len() / 8 { if t.pick(4) == 0 { data.put_u32_le(at * 8, (8 * t.pick(12)).to_u32()) } }
+    let changes: Vec<Change> = Vec.filled(4, Change { file: 0, parent: 0, reason: 0, attributes: 0 })
+    assert parse_changes(data, mut changes) <= 4
+    let out = Look { size: 0, modified: 0, flags: 0, links: 0, name_bytes: 0 }
+    let links: Vec<LinkAt> = Vec.filled(4, LinkAt { parent: 0, name_len: 0 })
+    let names: Vec<u8> = Vec.zeroed_u8(t.pick(60))
+    if read_links(data, mut out, mut links, mut names) {
+        assert out.links <= 4 && out.name_bytes.to_u64() <= names.len()
+    }
+}

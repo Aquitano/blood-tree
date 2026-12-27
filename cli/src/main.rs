@@ -1,6 +1,8 @@
 //! `bt`: blood-tree on the command line. It has no command that deletes anything.
 
 mod args;
+#[cfg(windows)]
+mod live;
 mod show;
 mod source;
 
@@ -23,6 +25,10 @@ use show::Show;
 const WRONG_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(code) = live::help_scanning() {
+        return code;
+    }
     let cli = Cli::parse();
     // Building the pool fails only when it already exists, and nothing has used it yet.
     let _ = rayon::ThreadPoolBuilder::new().num_threads(cli.options.threads).build_global();
@@ -73,6 +79,12 @@ fn run(cli: Cli) -> Result<()> {
             let parsed = Query::parse(&query, SystemTime::now()).map_err(|error| QueryMistake { query: query.clone(), error })?;
             show.find(&open(path.as_deref())?, &query, &parsed)?;
         }
+        #[cfg(windows)]
+        Some(Command::Search { query, sort, descending }) => live::search(&mut show, options, query, sort, descending)?,
+        #[cfg(windows)]
+        Some(Command::Index { status: true, .. }) => live::status(&mut show)?,
+        #[cfg(windows)]
+        Some(Command::Index { drives, without, no_admin, .. }) => live::index(&mut show, drives, without, no_admin)?,
         Some(Command::Types { path }) => show.types(&open(path.as_deref())?)?,
         Some(Command::Dupes { path, by, min_size }) => {
             let report = open(path.as_deref())?;

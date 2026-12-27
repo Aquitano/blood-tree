@@ -75,7 +75,7 @@ priv fn tree_of(user: Vec<Vec<u8>>) -> Built {
     let mft = Mft { handle: 0, cluster: CLUSTER, record: RECORD_BYTES, records: 0, extents: [], used: [], chunks: [], names: std.bytes.Bytes.new(), failed: false }
     keep_chunk(mut mft, move c)
     let exclude: Vec<Exclude> = []
-    let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return Built { nodes: [], names: std.bytes.Bytes.new() } }
+    let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return Built { nodes: [], names: std.bytes.Bytes.new(), records: [] } }
     roll_up(mut tree.nodes)
     move tree
 }
@@ -101,6 +101,7 @@ test "a table becomes a tree with holes, hard links and overflowing records coun
     ])
     assert listed(t) == "0/folder 40005 5\n0/other name 40000 5 again\n1/long name 40000 5\n1/tiny 5 0\n"
     assert t.nodes[0].size == 40005 && t.nodes[0].files == 3
+    assert t.records == [5, 24, 25, 25, 27]
 }
 
 test "deleted, torn and stale records are left out and orphans stay visible" {
@@ -136,4 +137,33 @@ test "only the part of a chunk that holds used records is read" {
     assert used_range(mft, 4096, 4096) == (8, 31)
     mft.used = []
     assert used_range(mft, 0, 4096) == (0, 4096)
+}
+
+test "damaged records never stop the scan or break the tree" (seed: u64, mut t: std.Tape) {
+    let kinds: [u32; 7] = [ATTRIBUTE_STANDARD, ATTRIBUTE_LIST, ATTRIBUTE_NAME, ATTRIBUTE_DATA, ATTRIBUTE_BITMAP, ATTRIBUTE_REPARSE, 0x100]
+    let user: Vec<Vec<u8>> = []
+    for _ in 0..1 + t.pick(6) {
+        let flags = t.pick(4).to_u16()
+        let base = if t.pick(4) == 0 { (24 + t.pick(8)) | (1u64 << 48) } else { 0 }
+        let parent = if t.pick(3) == 0 { 5 } else { 22 + t.pick(10) }
+        let runs = Vec.zeroed_u8(12)
+        for i in 0..runs.len() { runs[i] = t.pick(256).to_u8() }
+        let record = stored_record(1, flags, base, [
+            named(parent, if parent == 5 { 5 } else { 1 }, t.pick(4).to_u8(), "some name"),
+            data_runs(t.pick(1 << 40), runs),
+            resident(kinds[t.pick(7)], runs),
+        ])
+        for _ in 0..t.pick(5) {
+            // Behind the check bytes, which would only make the record unreadable.
+            let at = 56 + t.pick(300)
+            record[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { 0xFF }
+        }
+        user.push(move record)
+    }
+    let tree = tree_of(user)
+    assert tree.nodes.len() == tree.records.len()
+    for i in 1..tree.nodes.len() {
+        let up = tree.nodes[tree.nodes[i].parent.to_u64()]
+        assert tree.nodes[i].parent.to_u64() < i && up.first_child.to_u64() <= i && i < (up.first_child + up.child_count).to_u64()
+    }
 }

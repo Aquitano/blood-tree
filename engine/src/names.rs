@@ -18,7 +18,11 @@ pub(crate) fn fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    without_accents(text).flat_map(char::to_lowercase).collect()
+}
+
+pub(crate) fn without_accents(text: &str) -> impl Iterator<Item = char> {
+    text.nfd().filter(|c| !is_combining_mark(*c))
 }
 
 /// Text to look for in folded names. The needle carries an [`END`] where it touches an edge.
@@ -26,14 +30,28 @@ pub(crate) fn fold(text: &str) -> String {
 pub(crate) struct Needle {
     finder: Box<Finder<'static>>,
     at_start: bool,
-    pub is_empty: bool,
+    at_end: bool,
 }
 
 impl Needle {
     pub fn new(folded: &str, at_start: bool, at_end: bool) -> Needle {
         let edge = |wanted| if wanted { "\0" } else { "" };
         let bytes = format!("{}{folded}{}", edge(at_start), edge(at_end));
-        Needle { finder: Box::new(Finder::new(&bytes).into_owned()), at_start, is_empty: folded.is_empty() }
+        Needle { finder: Box::new(Finder::new(&bytes).into_owned()), at_start, at_end }
+    }
+
+    /// The text to look for, with its [`END`]s.
+    pub fn bytes(&self) -> &[u8] {
+        self.finder.needle()
+    }
+
+    /// Without the [`END`]s.
+    pub fn len(&self) -> usize {
+        self.bytes().len() - usize::from(self.at_start) - usize::from(self.at_end)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn is_in(&self, folded: &str) -> bool {

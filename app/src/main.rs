@@ -5,6 +5,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg_attr(not(windows), path = "no_finder.rs")]
+mod finder;
 mod format;
 mod icons;
 mod selection;
@@ -28,6 +30,7 @@ const SANS: &str = if cfg!(windows) { "Segoe UI Variable Text, Segoe UI" } else 
 fn setup(s: &mut State, waker: Waker) {
     s.set_waker(waker);
     s.read_volumes();
+    s.start_finder();
     match std::env::args_os().nth(1).map(PathBuf::from) {
         Some(folder) if folder.is_dir() => s.start_scan(folder),
         Some(saved) if saved.is_file() => s.open_saved(saved),
@@ -57,6 +60,9 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
         return true;
+    }
+    if let Some(is_used) = s.finder_key(event, tx) {
+        return is_used;
     }
     if event.key == Key::Function(1) {
         s.shows_keys = true;
@@ -144,9 +150,11 @@ fn app() -> App<State> {
         setup: Some(setup),
         poll: Some(|s: &mut State, _, tx| {
             let changed = s.poll();
-            if s.replaced {
-                tx.quit();
+            if std::mem::take(&mut s.replaced) {
+                // The live index stays, if there is one.
+                tx.close_window();
             }
+            s.finder.before_frame(tx);
             // Else the list would keep the row that was on top in its place.
             if std::mem::take(&mut s.has_new_matches)
                 && let Some(first) = s.match_keys.first()
@@ -154,9 +162,9 @@ fn app() -> App<State> {
                 tx.scroll_into_view_in(Tab::Files.table(), first.as_str());
             }
             if let Some(key) = s.focus.take() {
-                let is_button = [CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON].contains(&key);
+                let is_button = [CONFIRM_BUTTON, FAST_BUTTON, NORMAL_BUTTON, finder::REMOVE_BUTTON].contains(&key);
                 tx.focus_when_shown(key, is_button);
-                if let Some(row) = s.cursor_key().filter(|_| !is_button) {
+                if let Some(row) = s.cursor_key().filter(|_| !is_button && key == s.tab.table()) {
                     tx.scroll_into_view_in(key, row);
                 }
             }
@@ -171,6 +179,18 @@ fn app() -> App<State> {
             ("types", |s| scanned_tab(s, Tab::Types)),
             ("duplicates", |s| scanned_tab(s, Tab::Duplicates)),
             ("cleanup", |s| scanned_tab(s, Tab::CleanUp)),
+            #[cfg(windows)]
+            ("setup", |s| {
+                s.finder.is_open = true;
+                s.finder.open_setup();
+            }),
+            #[cfg(windows)]
+            ("search", |s| {
+                s.finder.start();
+                s.open_finder(true);
+                s.finder.text = rune::TextEdit::new(std::env::var("BLOOD_TREE_SCENE_SEARCH").unwrap_or_default());
+                settle(s, State::is_working);
+            }),
             ("changes", |s| {
                 scanned(s);
                 if let Some(file) = std::env::var_os("BLOOD_TREE_SCENE_SAVED") {
@@ -187,20 +207,35 @@ fn app() -> App<State> {
         s.settings.window = Some(placement.into());
         false
     })
-    .on_quit(|s, _| s.settings_saver()())
+    // Drawing with the processor is as fast here, opens the window sooner, and keeps the graphics driver
+    // with its 100 MB out of a program that waits in the tray all day.
+    .cpu_first(if cfg!(windows) { rune::CpuFirst::Only } else { rune::CpuFirst::Auto })
+    .keep_running()
+    .release_gpu_when_closed()
+    .on_close(|s, tx| {
+        if s.close_window() {
+            tx.quit();
+        }
+    })
+    .on_quit(|s, _| {
+        s.settings_saver()();
+        s.finder.finish();
+    })
 }
 
 fn main() {
-    // The number winresource gives the icon.
-    #[cfg(windows)]
-    rune::set_app_icon_resource(1);
+    if finder::is_done() {
+        return;
+    }
     let file = Settings::file();
     let settings = file.as_deref().map(Settings::load).unwrap_or_default();
     let mut app = app().color_scheme(settings.theme.scheme());
     if let Some(window) = settings.window {
         app = app.window_placement(window.into());
     }
-    app.with_state(State::with_settings(settings, file)).run();
+    let mut state = State::with_settings(settings, file);
+    let app = finder::attach(app, &mut state);
+    app.with_state(state).run();
 }
 
 #[cfg(test)]
@@ -254,6 +289,39 @@ mod tests {
         let tree = rt.state.tree().unwrap();
         assert_eq!(rt.state.selection().only().map(|id| tree.name(id)), Some("movie.mkv"));
         assert_eq!(rt.state.rows.len(), 4, "every folder above the file is open");
+    }
+
+    #[test]
+    fn several_selected_rows_are_dragged_together_and_a_click_picks_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        let mut rt = window(dir.path());
+        let middle = |rt: &Runtime<State>, name: &str| {
+            let id = find(&rt.state, name);
+            let key = &rt.state.rows.iter().find(|row| state::item_of_key(&row.key) == Some(id)).unwrap().key;
+            rt.find(key).expect("the row is shown")
+        };
+        rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::NONE } });
+        rt.frame(1.0 / 60.0);
+        let selected = rt.state.selection().len();
+        assert!(selected >= 3);
+
+        let (x, y) = middle(&rt, "b.txt");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 30.0, y + 30.0);
+        assert!(rt.events.iter().any(|event| event.starts_with("drag-out")), "{:?}", rt.events);
+        // From here on the system has the mouse.
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selection().len(), selected, "all of them go along");
+
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_paths(), [dir.path().join("b.txt")]);
     }
 
     #[test]
@@ -325,8 +393,7 @@ mod tests {
         let saved = dir.path().join("scan.btsnap");
 
         let mut state = State::new();
-        state.start_scan(dir.path().to_owned());
-        settle(&mut state, |s| s.job.is_some());
+        state.finish(Report::scan(dir.path(), |_| true).map_err(|e| e.to_string()), Duration::ZERO);
         assert!(!state.can_remove(find(&state, "a.bin")), "nothing goes before it is known what must stay");
         settle(&mut state, State::is_working);
         assert!(!state.can_remove(ROOT));

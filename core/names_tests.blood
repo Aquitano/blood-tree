@@ -1,0 +1,49 @@
+namespace bloodtree
+
+/// Looks at one name after the other and one byte after the other.
+priv fn ref_find_names(text: [u8], needle: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let name: u32 = 0
+    let from: u64 = 0
+    for end in 1..text.len() {
+        if text[end] != 0 { continue }
+        // Both NULs belong to the name, so that a needle can hold on to them.
+        let found = false
+        for at in from..end + 1 {
+            if at + needle.len() > end + 1 { break }
+            let same = true
+            for i in 0..needle.len() {
+                let b = text[at + i]
+                if b >= 'A' && b <= 'Z' { b += 32 }
+                if b != needle[i] { same = false }
+            }
+            if same { found = true }
+        }
+        if found { out.push(name) }
+        name += 1
+        from = end
+    }
+    out
+}
+
+test "the search kernel finds what a plain loop finds" {
+    // Few different bytes make many matches, also next to each other and across the 32-byte blocks.
+    let letters: [u8] = b"aAbB.\x00[{@`"
+    let needles: [[u8]; 9] = [b"a", b"ab", b"\x00a", b"b\x00", b"\x00ab\x00", b"[", b"{", b"a.b", b"aaaa"]
+    let state: u64 = 7
+    for size in [2u64, 31, 32, 33, 64, 65, 500, 4001] {
+        let text = std.bytes.Bytes.new()
+        text.push_byte(0)
+        while text.len() < size - 1 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            text.push_byte(letters[(state >> 33) % letters.len()])
+        }
+        text.push_byte(0)
+        for needle in needles {
+            let found: Vec<u32> = Vec.filled(text.len(), 0)
+            let count = find_names(text, needle, mut found)
+            found.truncate(count)
+            assert found == ref_find_names(text, needle)
+        }
+    }
+}

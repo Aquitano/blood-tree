@@ -1,5 +1,5 @@
 [tools]
-"github:anomalyco/blood" = "0.0.22"
+"github:anomalyco/blood" = "0.0.25"
 
 [tasks.test]
 description = "Test the Blood scanner and the Rust crates"

@@ -34,7 +34,8 @@ priv struct Folder {
     link: u32
 }
 
-priv struct Built { nodes: Vec<Node>, names: std.bytes.Bytes }
+/// `records` holds the file record number of every node.
+priv struct Built { nodes: Vec<Node>, names: std.bytes.Bytes, records: Vec<u32> }
 
 /// `None` when the table has no root folder or more names than a tree can hold.
 priv fn build_tree(move chunks: Vec<Chunk>, move names: std.bytes.Bytes, mut exclude: Vec<Exclude>) -> Option<Built> {
@@ -50,10 +51,11 @@ priv fn build_tree(move chunks: Vec<Chunk>, move names: std.bytes.Bytes, mut exc
     let total: u64 = 1
     for f in folders { total += f.children.to_u64() }
     if total >= NO_PARENT.to_u64() || names.len() + 64 > MAX_NAME_BYTES { return .None }
-    let out = Built { nodes: Vec.filled(total, root_node()), names: move names }
+    let out = Built { nodes: Vec.filled(total, root_node()), names: move names, records: Vec.filled(total, ROOT_RECORD) }
     let used = place_folders(mut chunks, mut folders, mut exclude, mut out)
     for chunk in move chunks { place_files(move chunk, mut folders, mut out) }
     out.nodes.truncate(used)
+    out.records.truncate(used)
     .Some(move out)
 }
 
@@ -168,6 +170,7 @@ priv fn place_folders(mut chunks: Vec<Chunk>, mut folders: Vec<Folder>, mut excl
             let n = folder_node(mut chunks, folders[sub.to_u64()], sub, mut out.names)
             n.parent = node
             out.nodes[slot.to_u64()] = n
+            out.records[slot.to_u64()] = folders[sub.to_u64()].record
             let enter = n.flags & FLAG_LINK == 0
             if exclude.len() > 0 {
                 let from = n.name_off.to_u64()
@@ -215,6 +218,7 @@ priv fn place_files(move chunk: Chunk, mut folders: Vec<Folder>, mut out: Built)
         let flags = record.flags & NODE_FLAGS
         // A second name for a folder is corrupt, and entering it twice could loop.
         if flags & FLAG_DIR != 0 { flags = flags | FLAG_LINK } else if record.flags & RECORD_PLACED != 0 { flags = flags | FLAG_HARD_LINK }
+        out.records[slot.to_u64()] = link.record
         out.nodes[slot.to_u64()] = Node {
             size: record.size,
             allocated: if flags & FLAG_DIR != 0 { 0 } else { record.allocated },

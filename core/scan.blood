@@ -123,6 +123,8 @@ priv struct Exclude { parts: Vec<str>, matched: u64, node: u32 }
 priv struct Walk {
     nodes: Vec<Node>
     names: std.bytes.Bytes
+    /// The number of each node in an NTFS volume, or empty when the file system has no such numbers.
+    records: Vec<u32>
     pending: Vec<DirJob>
     seen: Seen
     exclude: Vec<Exclude>
@@ -152,10 +154,12 @@ pub fn Scan.new(root: str, threads: u64, raw: bool) -> Scan needs { Kernel } {
     walk.nodes.push(root_node())
     walk.pending.push(root_job(root))
     walk.seen.dense = volume.dense_ids
+    if volume.dense_ids { walk.records.push(ROOT_RECORD) }
     walk.progress.total = volume.used
     if mft is .None {
         walk.nodes.reserve(volume.expected)
         walk.names.reserve(volume.expected * AVERAGE_NAME_BYTES)
+        if volume.dense_ids { walk.records.reserve(volume.expected) }
     }
     Scan { walk: move walk, workers: if threads == 0 { volume.workers } else { threads }, mft: move mft }
 }
@@ -203,6 +207,7 @@ priv fn finish_mft(mut w: Walk, move mft: Mft) -> bool {
     let .Some(tree) = build_tree(move mft.chunks, move mft.names, mut exclude) else { return false }
     w.nodes = move tree.nodes
     w.names = move tree.names
+    w.records = move tree.records
     roll_up(mut w.nodes)
     let root = w.nodes[0]
     w.progress = Progress { files: root.files.to_u64(), dirs: root.dirs.to_u64() + 1, allocated: root.allocated, total: w.progress.total }
@@ -220,7 +225,7 @@ pub fn Scan.close(move s: Scan) needs { Kernel } {
 
 priv fn empty_walk() -> Walk {
     Walk {
-        nodes: [], names: std.bytes.Bytes.new(), pending: [], seen: Seen { dense: false, bits: [], ids: Set.new() },
+        nodes: [], names: std.bytes.Bytes.new(), records: [], pending: [], seen: Seen { dense: false, bits: [], ids: Set.new() },
         exclude: [], progress: Progress { files: 0, dirs: 0, allocated: 0, total: 0 }, deadline: 0, idle: 0, from_mft: false,
     }
 }
@@ -282,6 +287,7 @@ priv fn merge(mut w: Walk, mut listing: Listing) {
             w.progress.files += 1
             if flags & FLAG_HARD_LINK == 0 { w.progress.allocated += e.allocated }
         }
+        if w.seen.dense { w.records.push(e.id.lo.to_u32()) }
         w.nodes.push(Node {
             size: e.size,
             allocated: e.allocated,
