@@ -21,10 +21,17 @@ const LEVEL: i32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
-    #[error("could not read the index: {0}")]
-    Io(#[from] io::Error),
+    #[error(transparent)]
+    Io(io::Error),
     #[error("the saved index is damaged or from another version")]
     Damaged,
+}
+
+impl From<io::Error> for FileError {
+    fn from(error: io::Error) -> FileError {
+        // A file that ends too early was not written to its end.
+        if error.kind() == io::ErrorKind::UnexpectedEof { FileError::Damaged } else { FileError::Io(error) }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

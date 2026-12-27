@@ -139,7 +139,16 @@ impl Finder {
     /// Reads the same drives again without asking for anything. The old index answers until that is done.
     pub fn rebuild(&mut self) {
         let Some(live) = self.live().filter(|_| self.building.is_none()) else { return };
-        let drives = live.read().volumes.iter().map(|v| v.name.clone()).collect();
+        let names = live.read().volumes.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
+        // A drive that is not there would make the whole scan fail, and with it the drives that need one.
+        let (away, drives): (Vec<_>, Vec<_>) = names.into_iter().zip(live.health()).partition(|(_, health)| *health == Health::Away);
+        let drives: Vec<String> = drives.into_iter().map(|(name, _)| name).collect();
+        if drives.is_empty() {
+            return;
+        }
+        for (drive, _) in away {
+            self.error = Some(format!("{drive} is not connected, so it is left out. Connect it and build the index again to list it."));
+        }
         self.read_drives(drives, live.excluded.clone(), true);
     }
 

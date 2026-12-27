@@ -1,5 +1,6 @@
 //! Reads whole drives into a new index.
 
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use super::journal::Journal;
@@ -53,6 +54,7 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
 /// Scans the drives into an index that [`Live::save`] will keep in `file`. Asks for administrator rights when those make it
 /// faster, unless `without_admin` says to take the slow way.
 pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<Live, HelperError> {
+    let _lock = lock(file)?;
     let is_wanted = |drive: &&String| !excluded.folders.iter().any(|folder| folder.trim_end_matches('\\').eq_ignore_ascii_case(drive));
     let drives: Vec<String> = drives.iter().filter(is_wanted).cloned().collect();
     if drives.is_empty() {
@@ -67,6 +69,20 @@ pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin
         pipe::scan_as_admin(&drives, excluded, on_progress)?
     };
     Ok(Live::new(index, excluded.clone(), file.to_owned()))
+}
+
+/// Keeps other processes from building an index in the same place at the same time, which would replace this one.
+pub(super) fn lock(file: &Path) -> Result<File, HelperError> {
+    let failed = |error: std::io::Error| HelperError::Failed(format!("{} cannot be written: {error}", file.display()));
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder).map_err(failed)?;
+    }
+    let lock = File::options().create(true).truncate(false).write(true).open(file.with_extension("lock")).map_err(failed)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(HelperError::Failed("another blood-tree is already reading the drives. Try again when it is done".to_owned())),
+        Err(TryLockError::Error(error)) => Err(failed(error)),
+    }
 }
 
 /// Where the index of this user is kept.

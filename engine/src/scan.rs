@@ -268,6 +268,7 @@ impl Tree {
     }
 
     /// The low 32 bits of a file's number on its NTFS volume. Elsewhere this is only the node's id.
+    /// The root always has the number that the root of a volume has, even when it is some other folder.
     pub fn record(&self, id: NodeId) -> u32 {
         // SAFETY: as in `nodes`. `bt_view` gives as many numbers as nodes.
         self.records.map_or(id, |records| unsafe { records.as_ref() }[id as usize])

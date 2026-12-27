@@ -186,3 +186,14 @@ fn follows_what_happens_on_a_real_drive() {
     let name = |name: &str| index.all_ids().filter(|&id| !index.is_gone(id) && index.name(id) == name).count();
     assert_eq!((name("late"), name("pkg"), name("back"), name("in.js")), (1, 0, 0, 0), "what happened while nobody followed is caught up");
 }
+
+#[test]
+fn only_one_process_builds_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("new").join("live.index");
+    let held = super::super::build::lock(&file).unwrap();
+    let build = || super::super::create(&file, &["?:".to_owned()], &Excluded::default(), true, |_| true).err().unwrap().to_string();
+    assert!(build().contains("already reading"));
+    drop(held);
+    assert!(!build().contains("already reading"), "it goes on to open the drive");
+}

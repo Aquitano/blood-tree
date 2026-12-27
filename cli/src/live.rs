@@ -36,7 +36,7 @@ fn open_saved() -> Result<Live> {
     if !file.exists() {
         bail!("There is no live index yet. Run bt index once to build it");
     }
-    let live = Live::open(&file).with_context(|| file.display().to_string())?;
+    let live = Live::open(&file).with_context(|| format!("{} cannot be used, so run bt index to build it again", file.display()))?;
     live.catch_up_once();
     Ok(live)
 }
@@ -84,6 +84,9 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     })?;
     drop(bar);
     live.catch_up_once();
+    if pipe::is_running() {
+        bail!("A blood-tree window was opened in the meantime and keeps its own index, so this one was not saved");
+    }
     live.save()?;
     show.index_state(&pipe::answer(&live, &everything())?)?;
     if !excluded.folders.is_empty() {
