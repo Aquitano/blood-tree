@@ -113,6 +113,8 @@ pub struct ScanOptions {
     pub threads: usize,
     /// Absolute folders that are listed but not entered.
     pub exclude: Vec<PathBuf>,
+    /// The same for every folder with one of these names, spelled as on disk.
+    pub exclude_names: Vec<String>,
     /// Read the NTFS Master File Table directly when the root is a volume this process may read.
     pub raw: bool,
     /// List the root alone and enter none of its folders.
@@ -121,7 +123,7 @@ pub struct ScanOptions {
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        ScanOptions { threads: 0, exclude: Vec::new(), raw: true, is_shallow: false }
+        ScanOptions { threads: 0, exclude: Vec::new(), exclude_names: Vec::new(), raw: true, is_shallow: false }
     }
 }
 
@@ -206,9 +208,10 @@ impl Tree {
         let mode = if options.is_shallow { 2 } else { options.raw.into() };
         // SAFETY: the pointer and length describe `path`, which outlives the call.
         let handle = Handle(unsafe { bt_open(path.as_ptr(), path.len(), options.threads as u32, mode) });
-        for relative in options.exclude.iter().filter_map(|folder| relative_to(&verbatim, folder)) {
-            // SAFETY: the pointer and length describe `relative`, which outlives the call.
-            if unsafe { bt_exclude(handle.0, relative.as_ptr(), relative.len()) } != 1 {
+        let anywhere = options.exclude_names.iter().map(|name| format!("/{name}"));
+        for folder in options.exclude.iter().filter_map(|folder| relative_to(&verbatim, folder)).chain(anywhere) {
+            // SAFETY: the pointer and length describe `folder`, which outlives the call.
+            if unsafe { bt_exclude(handle.0, folder.as_ptr(), folder.len()) } != 1 {
                 return Err(ScanError::Scanner);
             }
         }
@@ -447,6 +450,9 @@ mod tests {
         let options = ScanOptions { exclude: vec![skipped], ..ScanOptions::default() };
         let tree = Tree::scan_with(dir.path(), &options, |_| true).unwrap();
         assert_eq!((tree.files(ROOT), tree.info(ROOT).dirs, tree.size(ROOT)), (1, 3, 10_000));
+        let options = ScanOptions { exclude_names: vec!["skip".to_owned()], ..ScanOptions::default() };
+        let tree = Tree::scan_with(dir.path(), &options, |_| true).unwrap();
+        assert_eq!((tree.files(ROOT), tree.info(ROOT).dirs), (0, 3));
 
         let alone = Tree::scan_with(dir.path(), &ScanOptions { is_shallow: true, ..ScanOptions::default() }, |_| true).unwrap();
         assert_eq!((alone.files(ROOT), alone.info(ROOT).dirs), (0, 2));

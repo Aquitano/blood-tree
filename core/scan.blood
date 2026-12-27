@@ -117,6 +117,7 @@ priv struct Volume {
 priv struct Seen { dense: bool, bits: Vec<u64>, ids: Set<FileId> }
 
 /// A folder that is listed but not entered. `node` is the deepest folder on its path found so far.
+/// The first part is empty when only the second one, a name, matters.
 priv struct Exclude { parts: Vec<str>, matched: u64, node: u32 }
 
 /// The state the workers share.
@@ -178,7 +179,8 @@ pub fn Scan.new(root: str, threads: u64, way: Way) -> Scan needs { Kernel } {
     Scan { walk: move walk, workers: if threads == 0 { volume.workers } else { threads }, mft: move mft }
 }
 
-/// `path` is relative to the root, spelled as on disk, with `/` between folders.
+/// `path` is relative to the root, spelled as on disk, with `/` between folders. `/name` stands for every
+/// folder with that name.
 pub fn Scan.exclude(mut s: Scan, path: str) {
     s.walk.exclude.push(Exclude { parts: path.split("/"), matched: 0, node: 0 })
 }
@@ -354,6 +356,11 @@ priv fn skip_excluded(mut w: Walk, mut listing: Listing, base: u32) -> Vec<DirJo
 priv fn is_excluded(mut exclude: Vec<Exclude>, parent: u32, node: u32, name: [u8]) -> bool {
     let found = false
     for x in mut exclude {
+        if x.parts[0].len() == 0 {
+            let anywhere: [u8] = x.parts[1]
+            found = found || name.eq(anywhere)
+            continue
+        }
         if x.node != parent || x.matched == x.parts.len() { continue }
         let wanted: [u8] = x.parts[x.matched]
         if !name.eq(wanted) { continue }

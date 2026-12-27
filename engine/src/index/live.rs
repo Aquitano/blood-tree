@@ -372,7 +372,7 @@ impl Live {
 
     /// Lists the contents of a folder that moved here from a place that is not listed. The journal only tells of the folder.
     fn add_inside(&self, folder: Slot, path: &Path) {
-        let Ok(tree) = Tree::scan_with(path, &ScanOptions { raw: false, ..ScanOptions::default() }, |_| !self.is_stopped.load(Relaxed)) else { return };
+        let Ok(tree) = Tree::scan_with(path, &ScanOptions { raw: false, ..self.excluded.scan_options() }, |_| !self.is_stopped.load(Relaxed)) else { return };
         if !tree.has_records() || tree.method() != Method::Walk {
             return;
         }

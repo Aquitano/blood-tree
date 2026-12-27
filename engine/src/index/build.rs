@@ -7,7 +7,7 @@ use super::journal::Journal;
 use super::live::Live;
 use super::pipe::{self, HelperError};
 use super::{Excluded, Index, MOST_VOLUMES, Source, Volume};
-use crate::scan::{Progress, ScanError, ScanOptions, Tree};
+use crate::scan::{Progress, ScanError, Tree};
 use crate::volumes::{VolumeKind, volumes};
 
 /// The built-in drives.
@@ -34,9 +34,8 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
         let root = PathBuf::from(format!("{drive}\\"));
         // What changes during the scan is read again, from the journal where there is one.
         let volume = Volume::at_end(drive.clone());
-        // Listing a folder by folder is slow, so the ones that are left out by their path are not even opened.
         let mut last = Progress::default();
-        let tree = Tree::scan_with(&root, &ScanOptions { exclude: excluded.paths(), ..ScanOptions::default() }, |p| {
+        let tree = Tree::scan_with(&root, &excluded.scan_options(), |p| {
             last = p;
             on_progress(Progress { files: before.files + p.files, dirs: before.dirs + p.dirs, allocated: before.allocated + p.allocated, total: before.total + p.total })
         })?;

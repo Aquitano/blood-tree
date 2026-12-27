@@ -22,7 +22,8 @@ pub fn c_open(root: [u8], threads: u32, mode: u32) -> u64 {
     }
 }
 
-/// Lists a folder without entering it. `path` is relative to the root with `/` between folders.
+/// Lists a folder without entering it. `path` is relative to the root with `/` between folders,
+/// or `/name` for every folder with that name.
 @export("bt_exclude")
 pub fn c_exclude(handle: u64, path: [u8]) -> i32 {
     let text = std.text.from_utf8_lossy(path)
