@@ -132,6 +132,8 @@ priv struct Walk {
     deadline: u64
     idle: u64
     from_mft: bool
+    /// Lists the root alone.
+    is_shallow: bool
 }
 
 pub struct Scan {
@@ -141,22 +143,34 @@ pub struct Scan {
     priv mft: Option<Mft>
 }
 
+/// How a scan goes about it.
+@derive(Copy)
+pub enum Way {
+    /// Folder by folder.
+    Folders
+    /// From a file system's own tables where there are some, and then the root may also be a volume image.
+    Tables
+    /// The folders in the root are listed but not entered.
+    RootAlone
+}
+
 /// `root` is an absolute path, in `\\?\` form on Windows. `threads` 0 picks a number that suits the
-/// disk. `raw` allows reading a file system's own tables, and then `root` may also be a volume image.
-pub fn Scan.new(root: str, threads: u64, raw: bool) -> Scan needs { Kernel } {
+/// disk.
+pub fn Scan.new(root: str, threads: u64, way: Way) -> Scan needs { Kernel } {
     let volume = posix_volume(root)
     let mft: Option<Mft> = .None
     if std.os.target() is .Windows {
         volume = volume_of(root)
-        if raw { mft = open_mft(volume.device) }
+        if way is .Tables { mft = open_mft(volume.device) }
     }
     let walk = empty_walk()
+    walk.is_shallow = way is .RootAlone
     walk.nodes.push(root_node())
     walk.pending.push(root_job(root))
     walk.seen.dense = volume.dense_ids
     if volume.dense_ids { walk.records.push(ROOT_RECORD) }
     walk.progress.total = volume.used
-    if mft is .None {
+    if mft is .None && !walk.is_shallow {
         walk.nodes.reserve(volume.expected)
         walk.names.reserve(volume.expected * AVERAGE_NAME_BYTES)
         if volume.dense_ids { walk.records.reserve(volume.expected) }
@@ -226,7 +240,7 @@ pub fn Scan.close(move s: Scan) needs { Kernel } {
 priv fn empty_walk() -> Walk {
     Walk {
         nodes: [], names: std.bytes.Bytes.new(), records: [], pending: [], seen: Seen { dense: false, bits: [], ids: Set.new() },
-        exclude: [], progress: Progress { files: 0, dirs: 0, allocated: 0, total: 0 }, deadline: 0, idle: 0, from_mft: false,
+        exclude: [], progress: Progress { files: 0, dirs: 0, allocated: 0, total: 0 }, deadline: 0, idle: 0, from_mft: false, is_shallow: false,
     }
 }
 
@@ -256,7 +270,10 @@ priv fn list_folders(walk: std.sync.Mutex<Walk>) needs { Kernel, std.os.Libc, Da
     let buf: Vec<u8> = Vec.zeroed_u8(LIST_BUFFER_BYTES)
     while walk.with({ mut w => next_job(mut w) }) is .Some(job) {
         let listing = list_dir(job, mut buf)
-        walk.with { mut w => merge(mut w, mut listing) }
+        let skipped = walk.with({ mut w => merge(mut w, mut listing) })
+        if std.os.target() is .Windows {
+            for job in skipped { drop_job(job) }
+        }
     }
 }
 
@@ -270,7 +287,8 @@ priv fn next_job(mut w: Walk) -> Option<DirJob> {
     .None
 }
 
-priv fn merge(mut w: Walk, mut listing: Listing) {
+/// Returns the folders that are not entered.
+priv fn merge(mut w: Walk, mut listing: Listing) -> Vec<DirJob> {
     let at = listing.node.to_u64()
     if !listing.complete || w.names.len() + listing.names.len() > MAX_NAME_BYTES {
         w.nodes[at].flags = w.nodes[at].flags | FLAG_UNREADABLE
@@ -305,21 +323,31 @@ priv fn merge(mut w: Walk, mut listing: Listing) {
     w.progress.dirs += 1
     w.names.push_bytes(listing.names)
     for job in mut listing.dirs { job.node += base }
-    if w.exclude.len() > 0 { skip_excluded(mut w, mut listing, base) }
+    if w.is_shallow { return std.mem.replace(mut listing.dirs, []) }
+    let skipped: Vec<DirJob> = if w.exclude.len() > 0 { skip_excluded(mut w, mut listing, base) } else { [] }
     w.pending.append_move(std.mem.replace(mut listing.dirs, []))
+    skipped
 }
 
 /// Takes the folders the caller excluded out of `listing.dirs`.
-priv fn skip_excluded(mut w: Walk, mut listing: Listing, base: u32) {
+priv fn skip_excluded(mut w: Walk, mut listing: Listing, base: u32) -> Vec<DirJob> {
+    let excluded: Vec<u32> = []
     for i in 0..listing.entries.len() {
         let e = listing.entries[i]
         if e.flags & FLAG_DIR == 0 { continue }
         let from = e.name_off.to_u64()
         let node = base + i.to_u32()
         if is_excluded(mut w.exclude, listing.node, node, listing.names.view_range(from, from + e.name_len.to_u64())) {
-            listing.dirs.retain { job => job.node != node }
+            excluded.push(node)
         }
     }
+    let skipped: Vec<DirJob> = []
+    let entered: Vec<DirJob> = []
+    while (try listing.dirs.pop()).ok() is .Some(job) {
+        if excluded.contains(job.node) { skipped.push(move job) } else { entered.push(move job) }
+    }
+    listing.dirs = move entered
+    skipped
 }
 
 /// Follows the excluded paths one folder down and reports whether `node` ends one of them.

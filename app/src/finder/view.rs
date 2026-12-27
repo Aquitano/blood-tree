@@ -312,7 +312,7 @@ fn setup(s: &State, k: &Kit) -> El {
         text(if s.finder.live().is_some() { "Read the drives again" } else { "Find any file as you type" }).font(k.ty.body_medium).color(k.c.text_base),
     );
     if setup.drives.is_empty() {
-        page = page.child(muted("This needs a built-in drive with the NTFS file system, and there is none.".to_owned()));
+        page = page.child(muted("This needs a built-in drive, and none can be read.".to_owned()));
         return col().w_full().grow(1.0).center().child(page);
     }
     page = page

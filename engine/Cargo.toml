@@ -14,6 +14,7 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 csv = "1"
 jiff = { version = "0.2", features = ["serde"] }
 memchr = "2"
+notify = "9"
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

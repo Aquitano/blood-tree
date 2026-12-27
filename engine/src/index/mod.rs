@@ -20,6 +20,8 @@ pub mod pipe;
 mod properties;
 mod search;
 mod slots;
+#[cfg(windows)]
+mod watched;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -57,9 +59,20 @@ const GONE: Flags = Flags(1 << 15);
 pub struct Volume {
     /// `C:`, which is also the name of its first item.
     pub name: String,
-    /// The file system's change journal and how far it has been read.
+    /// The file system's change journal and how far it has been read, or 0 where there is none.
     pub journal: u64,
     pub next: u64,
+}
+
+impl Volume {
+    pub fn has_journal(&self) -> bool {
+        self.journal != 0
+    }
+
+    /// The number of a node, which only a journal needs to be the one in the file system. Otherwise every name has its own.
+    fn number(&self, tree: &Tree, id: NodeId) -> u32 {
+        if self.has_journal() { tree.record(id) } else { id }
+    }
 }
 
 /// A finished scan of a whole volume.
@@ -164,7 +177,7 @@ impl Index {
     /// Lists everything in the scans except the folders that `is_excluded` picks by name and path.
     pub fn new(sources: Vec<Source>, is_excluded: impl Fn(&Tree, NodeId) -> bool + Sync) -> Index {
         assert!(sources.len() <= MOST_VOLUMES);
-        let kept: Vec<Kept> = sources.par_iter().map(|source| Kept::new(&source.tree, &is_excluded)).collect();
+        let kept: Vec<Kept> = sources.par_iter().map(|source| Kept::new(source, &is_excluded)).collect();
         let mut entries: Vec<(&str, u32, NodeId)> = Vec::with_capacity(kept.iter().map(|k| k.count).sum());
         for (at, (source, kept)) in sources.iter().zip(&kept).enumerate() {
             let name = |id| if id == ROOT { source.volume.name.as_str() } else { source.tree.name(id) };
@@ -183,11 +196,11 @@ impl Index {
         }));
         let mut numbered: Vec<Vec<(u32, ItemId)>> = kept.iter().map(|k| Vec::with_capacity(k.count)).collect();
         for (item, &(_, at, id)) in entries.iter().enumerate() {
-            let (tree, volume) = (&sources[at as usize].tree, at << VOLUME_SHIFT);
+            let (Source { tree, volume }, base) = (&sources[at as usize], at << VOLUME_SHIFT);
             let node = tree.info(id);
-            let parent = tree.parent(id).map_or(NO_SLOT, |up| volume | tree.record(up));
+            let parent = tree.parent(id).map_or(NO_SLOT, |up| base | volume.number(tree, up));
             index.items.push(Info { parent, size: kept[at as usize].sizes[id as usize], modified: node.modified, flags: node.flags });
-            numbered[at as usize].push((tree.record(id), item as ItemId));
+            numbered[at as usize].push((volume.number(tree, id), item as ItemId));
         }
         drop(entries);
         for (at, mut numbers) in numbered.into_iter().enumerate() {
@@ -335,13 +348,13 @@ struct Kept {
 }
 
 impl Kept {
-    fn new(tree: &Tree, is_excluded: &(impl Fn(&Tree, NodeId) -> bool + Sync)) -> Kept {
+    fn new(Source { tree, volume }: &Source, is_excluded: &(impl Fn(&Tree, NodeId) -> bool + Sync)) -> Kept {
         let mut kept = Kept { is_kept: vec![false; tree.ids().len()], sizes: vec![0; tree.ids().len()], count: 0 };
         // A folder comes before everything inside it.
         for id in tree.ids() {
             let is_inside = tree.parent(id).is_none_or(|up| kept.has(up));
             // The scanner makes up folders for lost files and for what NTFS keeps for itself.
-            let is_real = tree.record(id) >> VOLUME_SHIFT == 0;
+            let is_real = volume.number(tree, id) >> VOLUME_SHIFT == 0;
             kept.is_kept[id as usize] = is_inside && is_real && (id == ROOT || !is_excluded(tree, id));
             kept.count += usize::from(kept.has(id));
         }

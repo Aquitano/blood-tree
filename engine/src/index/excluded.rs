@@ -1,6 +1,6 @@
 //! What the live index leaves out.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,11 @@ impl Excluded {
             }
             Some(_) => false,
         })
+    }
+
+    /// The folders that are named by their path, which a scan need not even open.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.folders.iter().filter(|folder| folder.contains('\\')).map(PathBuf::from).collect()
     }
 
     /// What this user leaves out in Everything, or else only what belongs to the system.

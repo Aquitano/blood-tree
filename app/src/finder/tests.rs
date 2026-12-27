@@ -10,7 +10,7 @@ use super::*;
 
 /// Lists a folder as if it were a drive, and follows the real drive it is on.
 fn listing(root: &Path) -> (State, Arc<Live>) {
-    let volume = Volume::at_end(root.display().to_string()).expect("Windows keeps a journal of this drive");
+    let volume = Volume::at_end(root.display().to_string());
     let source = Source { volume, tree: Tree::scan(root, |_| true).unwrap() };
     let live = Arc::new(Live::new(Index::new(vec![source], |_, _| false), Excluded::default(), root.join("index")));
     let mut state = State::new();

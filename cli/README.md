@@ -115,8 +115,8 @@ the path for any backslash, so `/^a.*\.pl$` finds nothing there and works in
 
 Build the live index once with `bt index`.
 
-The default build uses all built-in NTFS drives. Add a drive such as `C:` to
-limit it. `--no-admin` reads folders one by one without asking for administrator
+The default build uses all built-in drives. Add a drive such as `C:` to limit
+it. `--no-admin` reads folders one by one without asking for administrator
 rights. It takes a minute or more instead of seconds. `bt index --status` shows
 the state of the index.
 
