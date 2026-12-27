@@ -16,7 +16,7 @@ mod live;
 mod names;
 #[cfg(windows)]
 pub mod pipe;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod properties;
 mod search;
 mod slots;

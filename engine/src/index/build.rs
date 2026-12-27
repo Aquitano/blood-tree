@@ -127,8 +127,8 @@ pub fn default_file() -> Option<PathBuf> {
     kept.or_else(|| Some(cache?.join("blood-tree").join("live.index")))
 }
 
-#[cfg(windows)]
 /// Whether a scan of these drives by this process would read the file tables, which takes seconds.
+#[cfg(windows)]
 fn is_fast(drives: &[String]) -> bool {
     volumes().iter().filter(|v| drives.iter().any(|drive| v.root == Path::new(&format!("{drive}\\")))).all(|v| !v.is_faster_as_admin)
 }

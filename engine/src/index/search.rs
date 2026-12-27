@@ -95,8 +95,9 @@ enum Leaf<'q> {
     Own(&'q Test),
     /// In one of these folders.
     In(SlotSet),
-    /// In one of the folders `inside`, or its own name ends the path.
-    Path { inside: SlotSet, end: Pattern, above: Option<SlotSet> },
+    /// In one of the folders `inside`, or its own name ends the path below one of the folders after it. The name of
+    /// a volume can hold the whole path.
+    Path { inside: SlotSet, end: Option<(Pattern, Option<SlotSet>)>, volumes: Vec<ItemId> },
     /// Needs the path written out. The paths of all folders are there when many items have to be looked at.
     PathText(&'q Pattern, Option<Vec<String>>),
     /// With the length of every folder's path.
@@ -190,8 +191,9 @@ impl Index {
         let on_item = |leaf: &Leaf| match leaf {
             Leaf::Own(test) => test.on_name(name, folded).or_else(|| test.on_info(size, modified, flags, &query.zone)).unwrap_or(false),
             Leaf::In(inside) => inside.has(parent),
-            Leaf::Path { inside, end, above } => {
-                inside.has(parent) || (end.matches(name, folded) && above.as_ref().is_none_or(|above| above.has(parent)))
+            Leaf::Path { inside, end, volumes } => {
+                let is_end = |(end, above): &(Pattern, Option<SlotSet>)| end.matches(name, folded) && above.as_ref().is_none_or(|above| above.has(parent));
+                inside.has(parent) || volumes.contains(&id) || end.as_ref().is_some_and(is_end)
             }
             Leaf::PathText(pattern, folders) => {
                 let folder = folders.as_ref().and_then(|folders| Some(&folders[self.folders().place(self.parent(id)?)? as usize]));
@@ -329,8 +331,13 @@ impl Index {
 
     /// Folders whose path ends with these names. Only the last part of the first name has to match.
     fn folders_at(&self, names: &[&str]) -> Vec<ItemId> {
-        let Some((last, above)) = names.split_last() else { return Vec::new() };
-        let mut found = if last.is_empty() { self.par_ids().filter(|&id| !self.is_gone(id)).collect() } else { self.named(&Needle::new(last, !above.is_empty(), true)) };
+        let (last, above) = match names {
+            // Every path ends with nothing.
+            [""] => return self.par_ids().filter(|&id| !self.is_gone(id) && self.is_dir(id)).collect(),
+            [] | [.., ""] => return Vec::new(),
+            [above @ .., last] => (last, above),
+        };
+        let mut found = self.named(&Needle::new(last, !above.is_empty(), true));
         found.extend(self.roots().filter(|&id| self.name(id).contains(MAIN_SEPARATOR)));
         found.retain(|&id| {
             // The name of a volume can be a path itself.
@@ -347,23 +354,23 @@ impl Index {
     fn path_leaf<'q>(&self, text: &str) -> Leaf<'q> {
         let names: Vec<&str> = text.split(MAIN_SEPARATOR).collect();
         let (last, above) = names.split_last().expect("splitting always gives a part");
+        let volumes: Vec<ItemId> = self.roots().filter(|&id| self.name(id).contains(MAIN_SEPARATOR) && fold(self.name(id)).contains(text)).collect();
         if last.is_empty() {
-            return Leaf::In(self.inside(&self.folders_at(above)));
+            let inside = self.inside(&[self.folders_at(above), volumes.clone()].concat());
+            return Leaf::Path { inside, end: None, volumes };
         }
         let needle = Needle::new(last, !above.is_empty(), false);
         let above = (!above.is_empty()).then(|| self.only(&self.folders_at(above)));
         let mut ends = self.named(&needle);
         ends.retain(|&id| self.is_dir(id) && above.as_ref().is_none_or(|above| above.has(self.parent_slot(id))));
-        ends.extend(self.roots().filter(|&id| self.name(id).contains(MAIN_SEPARATOR) && fold(&self.path(id)).contains(text)));
-        Leaf::Path { inside: self.inside(&ends), end: Pattern::Text(needle), above }
+        ends.extend(&volumes);
+        Leaf::Path { inside: self.inside(&ends), end: Some((Pattern::Text(needle), above)), volumes }
     }
 
     /// The folders whose path, written with a separator at the end, holds the text.
     fn folders_with(&self, text: &str) -> SlotSet {
-        match self.path_leaf(text) {
-            Leaf::In(inside) | Leaf::Path { inside, .. } => inside,
-            _ => unreachable!("a path term becomes one of these"),
-        }
+        let Leaf::Path { inside, .. } = self.path_leaf(text) else { unreachable!("that is what a path term becomes") };
+        inside
     }
 
     fn only(&self, folders: &[ItemId]) -> SlotSet {

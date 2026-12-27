@@ -1,6 +1,7 @@
 //! Compares the index with a plain list of files that goes through the same random changes.
 
 use std::collections::BTreeMap;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
@@ -14,6 +15,7 @@ use super::{Excluded, Index, Order, Slot, SortBy, Source, Volume};
 use crate::import::sample_tree;
 use crate::names::fold;
 use crate::query::{Dialect, Query};
+#[cfg(windows)]
 use crate::report::Report;
 use crate::scan::Flags;
 
@@ -30,6 +32,7 @@ struct File {
 /// What a disk holds, by file number.
 #[derive(Clone, Debug)]
 struct Disk {
+    volume: String,
     files: BTreeMap<Slot, File>,
     next: Slot,
 }
@@ -71,9 +74,9 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 impl Disk {
-    fn new() -> Disk {
+    fn new(volume: &str) -> Disk {
         let root = File { links: Vec::new(), size: 0, modified: 0, is_dir: true };
-        Disk { files: BTreeMap::from([(ROOT, root)]), next: 1 }
+        Disk { volume: volume.to_owned(), files: BTreeMap::from([(ROOT, root)]), next: 1 }
     }
 
     fn folders(&self) -> Vec<Slot> {
@@ -172,11 +175,11 @@ impl Disk {
     /// Every name as the index should list it.
     fn items(&self) -> Vec<Item> {
         let mut items = Vec::new();
-        let mut open = vec![(ROOT, "C:".to_owned())];
+        let mut open = vec![(ROOT, self.volume.clone())];
         while let Some((folder, path)) = open.pop() {
             for (&slot, file) in &self.files {
                 for (_, name) in file.links.iter().filter(|link| link.0 == folder) {
-                    let path = format!("{path}\\{name}");
+                    let path = format!("{path}{MAIN_SEPARATOR}{name}");
                     items.push(Item { path: path.clone(), name: name.clone(), size: self.size(slot), modified: file.modified, is_dir: file.is_dir });
                     if file.is_dir {
                         open.push((slot, path));
@@ -184,7 +187,7 @@ impl Disk {
                 }
             }
         }
-        items.push(Item { path: "C:".to_owned(), name: "C:".to_owned(), size: self.size(ROOT), modified: 0, is_dir: true });
+        items.push(Item { path: self.volume.clone(), name: self.volume.clone(), size: self.size(ROOT), modified: 0, is_dir: true });
         items.sort();
         items
     }
@@ -207,8 +210,8 @@ struct Item {
     is_dir: bool,
 }
 
-fn new_index() -> Index {
-    let volume = Volume { name: "C:".to_owned(), journal: 0, next: 0 };
+fn new_index(volume: &str) -> Index {
+    let volume = Volume { name: volume.to_owned(), journal: 0, next: 0 };
     let mut index = Index::new(vec![Source { volume, tree: sample_tree("\"C:\\gone\",0,0,,32,0,0") }], |tree, id| tree.name(id) == "gone");
     index.settle();
     index
@@ -219,7 +222,7 @@ fn found(index: &Index, query: &str, order: Order, limit: usize) -> Vec<Item> {
     let found = index.search(&query, order, limit, &AtomicBool::new(false));
     let item = |&id: &u32| {
         let info = index.info(id);
-        Item { path: index.path(id).trim_end_matches('\\').to_owned(), name: index.name(id).to_owned(), size: info.size, modified: info.modified, is_dir: index.is_dir(id) }
+        Item { path: index.path(id).trim_end_matches(MAIN_SEPARATOR).to_owned(), name: index.name(id).to_owned(), size: info.size, modified: info.modified, is_dir: index.is_dir(id) }
     };
     assert!(found.ids.len() == found.total.min(limit), "{} of {}", found.ids.len(), found.total);
     found.ids.iter().map(item).collect()
@@ -230,8 +233,13 @@ fn sorted(mut items: Vec<Item>) -> Vec<Item> {
     items
 }
 
-fn disk_after(steps: &[Step]) -> (Disk, Index) {
-    let (mut disk, mut index) = (Disk::new(), new_index());
+/// Off Windows a volume can be named like a folder, or not at all.
+fn volume() -> impl Strategy<Value = String> {
+    select(vec!["C:", "", "|a", "|main|b.rs"]).prop_map(|name| name.replace('|', MAIN_SEPARATOR_STR))
+}
+
+fn disk_after(volume: &str, steps: &[Step]) -> (Disk, Index) {
+    let (mut disk, mut index) = (Disk::new(volume), new_index(volume));
     steps.iter().for_each(|step| disk.take(step, &mut index));
     (disk, index)
 }
@@ -291,9 +299,9 @@ fn asked() -> impl Strategy<Value = Asked> {
         4 => name().prop_map(Asked::Name),
         2 => name().prop_map(Asked::Starts),
         2 => name().prop_map(Asked::Ends),
-        3 => vec(name(), 2..4).prop_map(|names| Asked::Path(names.join("\\"))),
-        1 => name().prop_map(|name| Asked::Path(format!("{name}\\"))),
-        1 => name().prop_map(|name| Asked::Path(format!("\\{name}"))),
+        3 => vec(name(), 2..4).prop_map(|names| Asked::Path(names.join(MAIN_SEPARATOR_STR))),
+        1 => name().prop_map(|name| Asked::Path(format!("{name}{MAIN_SEPARATOR}"))),
+        1 => name().prop_map(|name| Asked::Path(format!("{MAIN_SEPARATOR}{name}"))),
         1 => select(vec!["rs", "txt", "b"]).prop_map(|text| Asked::Extension(text.to_owned())),
         1 => any::<bool>().prop_map(Asked::Folder),
         1 => size().prop_map(Asked::Larger),
@@ -311,9 +319,9 @@ fn asked() -> impl Strategy<Value = Asked> {
 /// One word of a query with wildcards and modifiers.
 fn term() -> impl Strategy<Value = String> {
     let modifier = select(vec!["", "", "", "case:", "diacritics:", "ww:", "startwith:", "endwith:", "exact:", "path:", "nopath:", "file:", "folder:", "case:path:", "ext:", "in:", "regex:"]);
-    let piece = select(vec!["a", "A", "b", "ä", "Ü", "ß", "İ", "日", "1", "10", ".", ".rs", "txt", "*", "**", "?", "\\", "-", "main"]);
+    let piece = select(vec!["a", "A", "b", "ä", "Ü", "ß", "İ", "日", "1", "10", ".", ".rs", "txt", "*", "**", "?", MAIN_SEPARATOR_STR, "-", "main"]);
     (modifier, vec(piece, 1..5)).prop_map(|(modifier, parts)| match modifier {
-        "regex:" => format!("regex:^.*{}", parts.concat().replace(['*', '?', '\\'], ".")),
+        "regex:" => format!("regex:^.*{}", parts.concat().replace(['*', '?', MAIN_SEPARATOR], ".")),
         _ => format!("{modifier}\"{}\"", parts.concat()),
     })
 }
@@ -322,8 +330,8 @@ proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
-    fn the_index_always_lists_what_is_on_the_disk(steps in vec(step(), 1..40)) {
-        let (mut disk, mut index) = (Disk::new(), new_index());
+    fn the_index_always_lists_what_is_on_the_disk(volume in volume(), steps in vec(step(), 1..40)) {
+        let (mut disk, mut index) = (Disk::new(&volume), new_index(&volume));
         for step in &steps {
             disk.take(step, &mut index);
             let all = found(&index, "", Order::default(), usize::MAX);
@@ -334,8 +342,8 @@ proptest! {
     }
 
     #[test]
-    fn a_search_finds_what_it_says(steps in vec(step(), 10..60), asked in vec(asked(), 8)) {
-        let (disk, index) = disk_after(&steps);
+    fn a_search_finds_what_it_says(volume in volume(), steps in vec(step(), 10..60), asked in vec(asked(), 8)) {
+        let (disk, index) = disk_after(&volume, &steps);
         let items = disk.items();
         for asked in asked {
             let expected: Vec<Item> = items.iter().filter(|item| asked.fits(item, &item.path)).cloned().collect();
@@ -343,9 +351,11 @@ proptest! {
         }
     }
 
+    /// A list of files from Windows, which is the only kind there is, has its paths.
+    #[cfg(windows)]
     #[test]
     fn a_scan_finds_the_same(steps in vec(step(), 10..60), asked in vec(asked(), 8)) {
-        let items = disk_after(&steps).0.items();
+        let items = disk_after("C:", &steps).0.items();
         let row = |item: &Item| format!("\"{}{}\",{},0,,{},0,0", item.path, if item.is_dir { "\\" } else { "" }, item.size, if item.is_dir { 16 } else { 32 });
         let report = Report::new(sample_tree(&items.iter().map(row).collect::<Vec<_>>().join("\n")));
         for asked in asked {
@@ -361,21 +371,28 @@ proptest! {
 
     /// Only the inner query can use the fast ways to rule names out.
     #[test]
-    fn the_fast_ways_lose_nothing(steps in vec(step(), 10..60), terms in vec(term(), 8)) {
-        let (disk, index) = disk_after(&steps);
-        let row = |item: &Item| format!("\"{}{}\",{},0,,{},0,0", item.path, if item.is_dir { "\\" } else { "" }, item.size, if item.is_dir { 16 } else { 32 });
-        let report = Report::new(sample_tree(&disk.items().iter().map(row).collect::<Vec<_>>().join("\n")));
+    fn the_fast_ways_lose_nothing(volume in volume(), steps in vec(step(), 10..60), terms in vec(term(), 8)) {
+        let index = disk_after(&volume, &steps).1;
         for term in terms {
             let slow = format!("!<!<{term}>>");
             prop_assert_eq!(found(&index, &term, Order::default(), usize::MAX), found(&index, &slow, Order::default(), usize::MAX), "{}", term);
-            let scan = |text: &str| report.search(&Query::parse(text, SystemTime::now()).unwrap(), usize::MAX).ids;
-            prop_assert_eq!(scan(&term), scan(&slow), "{} in a scan", term);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_fast_ways_of_a_scan_lose_nothing(steps in vec(step(), 10..60), terms in vec(term(), 8)) {
+        let row = |item: &Item| format!("\"{}{}\",{},0,,{},0,0", item.path, if item.is_dir { "\\" } else { "" }, item.size, if item.is_dir { 16 } else { 32 });
+        let report = Report::new(sample_tree(&disk_after("C:", &steps).0.items().iter().map(row).collect::<Vec<_>>().join("\n")));
+        let scan = |text: &str| report.search(&Query::parse(text, SystemTime::now()).unwrap(), usize::MAX).ids;
+        for term in terms {
+            prop_assert_eq!(scan(&term), scan(&format!("!<!<{term}>>")), "{}", term);
         }
     }
 
     #[test]
     fn a_limit_keeps_the_first_of_every_order(steps in vec(step(), 10..80), limit in 0..20usize, is_descending: bool) {
-        let index = disk_after(&steps).1;
+        let index = disk_after("C:", &steps).1;
         for by in [SortBy::Name, SortBy::Path, SortBy::Size, SortBy::Modified, SortBy::Extension] {
             let order = Order { by, is_descending };
             let all = found(&index, "", order, usize::MAX);
@@ -404,7 +421,7 @@ proptest! {
         "today", "now", "last", "2026", "12", "99999999999999999999", "1.5", "kb", "m", "days", "13:00", "parent:", "child:", "kind:", "(", "[", "🙂", "\t", "attrib:", "content:",
     ]), 0..10)) {
         let text = parts.concat();
-        let index = new_index();
+        let index = new_index("C:");
         for dialect in [Dialect::Live, Dialect::Scan] {
             match Query::parse_for(dialect, &text, SystemTime::now()) {
                 Ok(query) if dialect == Dialect::Live => drop(index.search(&query, Order::default(), 9, &AtomicBool::new(false))),
