@@ -330,7 +330,7 @@ pub fn duplicates(s: &State, k: &Kit) -> El {
         .child(picker)
         .child(text(format!("{} in extra copies", bytes(wasted))).font(theme::numbers(k.ty.small)).color(k.c.text_muted).truncate());
     if groups.is_empty() {
-        return with_note(note, message("No duplicates over 1 MB".into(), "Smaller files are skipped.", k), k);
+        return with_note(note, message("No duplicate files of at least 1 MB".into(), "Smaller files are skipped.", k), k);
     }
     let (kit, look) = (k.clone(), RowLook::new(k));
     let table = Table::new(
@@ -381,7 +381,7 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
     if groups.is_empty() {
         return message("Nothing obvious to clean up".into(), "No caches, build output or leftovers were found here.", k);
     }
-    let note = text("Suggestions only. Nothing is removed until you choose it.").font(k.ty.small).color(k.c.text_muted);
+    let note = text("Suggestions only. Nothing is moved until you choose it.").font(k.ty.small).color(k.c.text_muted);
     let (kit, look) = (k.clone(), RowLook::new(k));
     let mut style = theme::table(k);
     style.row_height = 44.0;
@@ -421,7 +421,7 @@ pub fn cleanup(s: &State, k: &Kit) -> El {
                     .child(text(tree.name(id)).font(kit.ty.ui).color(kit.c.text_base).truncate())
                     .child(text(parent_path(tree, id)).font(kit.ty.small).color(kit.c.text_muted).truncate_middle()),
             ),
-            (RowContent::Item(id), "safety") if s.is_leaving(id) => Cell::text("Being deleted").muted(),
+            (RowContent::Item(id), "safety") if s.is_leaving(id) => Cell::text("Being moved").muted(),
             (RowContent::Item(id), "allocated") => Cell::text(bytes(tree.allocated(id))),
             _ => Cell::text(""),
         }

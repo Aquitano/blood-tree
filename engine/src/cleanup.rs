@@ -85,7 +85,7 @@ impl Rule {
             Rule::CrashDumps => (Safe, "Crash reports", "Memory contents saved when a program or Windows crashed. They only help to find the cause of that crash."),
             Rule::PreviousWindows => (Review, "Previous Windows installation", "Without it you cannot go back to the version of Windows from before the last upgrade. Look for personal files in its Users folder, then remove it in Settings, System, Storage, Temporary files."),
             Rule::OldInstallers => (Review, "Old installers in Downloads", "Setup files and disk images from more than 90 days ago. Programs that are already installed do not need them, but some may be programs that run without installing."),
-            Rule::RecycleBin => (Review, "Recycle bin", "Files you already deleted. After this they cannot be restored."),
+            Rule::RecycleBin => (Review, "Recycle Bin", "Files you already deleted. After this they cannot be restored."),
             Rule::VirtualDisks => (Review, "Docker and WSL disks", "Do not delete these files: each one holds a whole Linux system or all Docker images and volumes. To make them smaller, run docker system prune, or delete files inside Linux, and then compact the disk."),
         }
     }
@@ -529,7 +529,7 @@ mod tests {
                 only("Old temporary files", &[r"Users\me\AppData\Local\Temp\left"]),
                 only("Package manager caches", &[r"Users\me\.cargo\registry\cache"]),
                 only("Packages and build output in hidden folders", &[r"Users\me\.tool\projects\web\node_modules"]),
-                only("Recycle bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
+                only("Recycle Bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
                 only("Rust build folders", &[r"Users\me\.tool\projects\rust\target\debug"]),
                 only("node_modules folders", &[r"Users\me\code\app\node_modules"]),
             ]

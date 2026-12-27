@@ -8,20 +8,20 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const AFTER_HELP: &str = "\
 Examples:
-  bt                                   what uses the space in this folder
-  bt snapshot C:\\ -o c.btsnap          scan once
+  bt                                   show what uses space in this folder
+  bt snapshot C:\\ -o c.btsnap          save a scan
   bt find \"kind:video larger:1g\" --from c.btsnap
-  bt diff c.btsnap C:\\                 what changed since then
+  bt diff c.btsnap C:\\                 show what changed since then
 
 Exit codes: 0 done, 1 failed, 2 wrong usage or a mistake in the search.
 bt never deletes or changes the files it looks at.";
 
 #[derive(Parser)]
-#[command(name = "bt", version, about = "Shows which files and folders use the space on a disk", after_help = AFTER_HELP)]
+#[command(name = "bt", version, about = "Finds what uses space on a disk and searches files by name", after_help = AFTER_HELP)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
-    /// The folder to look at [default: the current folder]
+    /// Folder to scan [default: current folder]
     pub path: Option<PathBuf>,
     #[command(flatten)]
     pub options: Options,
@@ -29,22 +29,22 @@ pub struct Cli {
 
 #[derive(Args)]
 pub struct Options {
-    /// Use a saved snapshot or a WizTree CSV instead of scanning. PATH then picks a folder inside it
+    /// Read a saved snapshot or WizTree CSV. PATH selects a folder inside it
     #[arg(long, global = true, value_name = "FILE")]
     pub from: Option<PathBuf>,
-    /// Do not look inside this folder. Can be repeated
+    /// Skip this folder. Repeat for more folders
     #[arg(long, global = true, value_name = "FOLDER", conflicts_with = "from", value_parser = folder)]
     pub exclude: Vec<PathBuf>,
-    /// Threads to scan with, 0 for a number that suits the disk
+    /// Number of scan threads. 0 chooses a value for the disk
     #[arg(long, global = true, value_name = "N", default_value_t = 0)]
     pub threads: usize,
-    /// Print JSON in the shape that cli/README.md documents
+    /// Print the JSON format documented in cli/README.md
     #[arg(long, global = true)]
     pub json: bool,
-    /// Print exact bytes instead of KB, MB and GB
+    /// Print bytes instead of KB, MB and GB
     #[arg(long, global = true)]
     pub bytes: bool,
-    /// Entries to print, 0 for all
+    /// Maximum entries to print. 0 prints all
     #[arg(short = 'n', long, global = true, value_name = "N", default_value_t = 20)]
     pub limit: usize,
 }
@@ -57,7 +57,7 @@ impl Options {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum By {
-    /// Read the files and compare what is in them
+    /// Read files and compare their contents
     Content,
     /// Same name and size
     Name,
@@ -100,10 +100,10 @@ impl From<SortKey> for blood_tree_engine::index::SortBy {
 
 #[derive(Args)]
 pub struct Output {
-    /// The file to write
+    /// File to write
     #[arg(short, long, value_name = "FILE")]
     pub output: Option<PathBuf>,
-    /// Replace the file if it exists
+    /// Replace an existing file
     #[arg(long)]
     pub force: bool,
 }
@@ -112,21 +112,21 @@ pub struct Output {
 pub enum Command {
     /// List the largest files
     Top { path: Option<PathBuf> },
-    /// Show folders inside folders
+    /// Show nested folders
     Tree {
         path: Option<PathBuf>,
         /// Levels to show
         #[arg(short, long, default_value_t = 2)]
         depth: usize,
     },
-    /// Search names, sizes, dates and more
+    /// Search by name, size, date and more
     #[command(after_help = "\
 Terms: *.mp4  \"two words\"  !not  this|that  >=500m  a>100k  <2026/01/01  >today-7  =folder  /regex
 Words: kind:video  ext:mp4,mkv  in:downloads  larger:1g  smaller:10k  older:1y  newer:7d  type:folder  empty:folder
 
 Spaces mean \"and\". Put the search in quotes so the shell leaves it alone.")]
     Find { query: String, path: Option<PathBuf> },
-    /// Search all drives at once in the live index, in milliseconds
+    /// Search all indexed drives
     #[cfg(windows)]
     #[command(after_help = "\
 Terms: everything that find knows, and Everything's own:
@@ -142,7 +142,7 @@ The first bt index asks for administrator rights once. After that nothing here n
         #[arg(long)]
         descending: bool,
     },
-    /// Build the live index that search uses, or show how it is doing
+    /// Build the live search index or show its status
     #[cfg(windows)]
     Index {
         /// Drives such as C: [default: all built-in NTFS drives]
@@ -150,7 +150,7 @@ The first bt index asks for administrator rights once. After that nothing here n
         /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out]
         #[arg(long, value_name = "FOLDER")]
         without: Vec<String>,
-        /// Read folder by folder, which takes a minute or more instead of seconds but asks for nothing
+        /// Read folders one by one. This takes a minute or more instead of seconds and needs no administrator rights
         #[arg(long)]
         no_admin: bool,
         /// Only show how the index is doing
@@ -164,13 +164,13 @@ The first bt index asks for administrator rights once. After that nothing here n
         path: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = By::Content)]
         by: By,
-        /// Ignore files smaller than this
+        /// Skip files smaller than this
         #[arg(long, value_name = "SIZE", default_value = "1m", value_parser = size)]
         min_size: u64,
     },
     /// Suggest what can probably go. Prints only
     Clean { path: Option<PathBuf> },
-    /// Write every file and folder as WizTree CSV, or as JSON with --json
+    /// Write every file and folder as WizTree CSV, or JSON with --json
     Export {
         path: Option<PathBuf>,
         /// Write CSV, which is the default
@@ -179,19 +179,19 @@ The first bt index asks for administrator rights once. After that nothing here n
         #[command(flatten)]
         output: Output,
     },
-    /// Turn a WizTree CSV into a snapshot
+    /// Create a snapshot from a WizTree CSV
     Import {
         csv: PathBuf,
         #[command(flatten)]
         output: Output,
     },
-    /// Save a scan to a file, to compare or search it later
+    /// Save a scan so you can compare or search it later
     Snapshot {
         path: Option<PathBuf>,
         #[command(flatten)]
         output: Output,
     },
-    /// Show what changed between two scans
+    /// Show changes between two scans
     Diff {
         /// A snapshot, a CSV or a folder
         old: PathBuf,
@@ -207,5 +207,5 @@ fn size(text: &str) -> Result<u64, String> {
 }
 
 fn folder(text: &str) -> Result<PathBuf, String> {
-    std::path::absolute(text).ok().filter(|path| path.is_dir()).ok_or_else(|| "there is no such folder".to_owned())
+    std::path::absolute(text).ok().filter(|path| path.is_dir()).ok_or_else(|| "folder not found".to_owned())
 }

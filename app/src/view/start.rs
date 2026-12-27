@@ -35,7 +35,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     for (i, volume) in s.volumes.iter().enumerate().filter(|(_, v)| v.kind != VolumeKind::Optical) {
         page = page.child(super::line(k)).child(drive(volume, i, k));
     }
-    page = page.child(super::line(k)).child(text("Or a folder").font(k.ty.body_medium).color(k.c.text_base).pt(22.0).pb(8.0));
+    page = page.child(super::line(k)).child(text("Scan a folder").font(k.ty.body_medium).color(k.c.text_base).pt(22.0).pb(8.0));
     for (i, (label, path)) in places().into_iter().enumerate() {
         page = page.child(super::line(k)).child(place(label, path, i, k));
     }
@@ -97,7 +97,7 @@ fn drive(v: &Volume, index: usize, k: &Kit) -> El {
         _ => "",
     };
     let numbers = theme::numbers(k.ty.ui);
-    let space = if v.total == 0 { "Not answering".to_owned() } else { format!("{} free of {}", bytes(v.free), bytes(v.total)) };
+    let space = if v.total == 0 { "Not responding".to_owned() } else { format!("{} free of {}", bytes(v.free), bytes(v.total)) };
     row()
         .key(format!("drive-{index}"))
         .role("button")

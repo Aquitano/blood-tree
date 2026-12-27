@@ -391,7 +391,7 @@ fn status(s: &State, k: &Kit) -> El {
         bar = bar.child(text(format!("{count} selected, {}", bytes(s.selected_bytes()))).key("selected").font(small).color(k.c.text_base));
     }
     if report.unreadable > 0 {
-        bar = bar.child(muted(format!("{} without access", counted(report.unreadable as u64, "folder"))));
+        bar = bar.child(muted(format!("{} could not be read", counted(report.unreadable as u64, "folder"))));
     }
     bar
 }

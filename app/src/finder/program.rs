@@ -120,7 +120,7 @@ impl State {
         });
         match tray {
             Ok(tray) => self.finder.tray = Some(tray),
-            Err(error) => self.error = Some(format!("The tray icon could not be shown. {error}")),
+            Err(error) => self.error = Some(format!("Could not show the tray icon. {error}")),
         }
     }
 
@@ -131,7 +131,7 @@ impl State {
     pub fn toggle_autostart(&mut self) {
         let done = if autostart::is_on() { autostart::turn_off() } else { autostart::turn_on(BACKGROUND_FLAG) };
         if let Err(error) = done {
-            self.error = Some(format!("Windows did not take the change. {error}"));
+            self.error = Some(format!("Windows did not change this setting. {error}"));
         }
     }
 
@@ -151,7 +151,7 @@ impl State {
         };
         match keys.parse().and_then(|shortcut| app.register_shortcut(shortcut, on_press)) {
             Ok(id) => self.finder.hotkey = Some(id),
-            Err(error) => self.error = Some(format!("{keys} cannot open the search. {error}")),
+            Err(error) => self.error = Some(format!("{keys} cannot open search. {error}")),
         }
     }
 }

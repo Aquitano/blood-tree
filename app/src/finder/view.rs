@@ -28,7 +28,7 @@ fn view(s: &State, k: &Kit) -> El {
     let body = match (&finder.building, &finder.setup, finder.status) {
         (Some(_), Some(_), _) => building(s, k),
         (None, Some(_), _) => setup(s, k),
-        (_, None, Status::Elsewhere) => note("Another blood-tree window with administrator rights keeps the index. Close it and try again.", k),
+        (_, None, Status::Elsewhere) => note("Another blood-tree window with administrator rights is using the index. Close it and try again.", k),
         (_, None, Status::Loading | Status::Missing) => el().w_full().grow(1.0),
         (_, None, Status::Ready) => list(s, k),
     };
@@ -317,13 +317,13 @@ fn setup(s: &State, k: &Kit) -> El {
     }
     page = page
         .child(muted(format!(
-            "blood-tree reads the names of all files on {} once and then follows every change. As administrator this takes seconds, and Windows will ask you first. Without, it opens every folder, which takes a minute or more.",
+            "blood-tree reads all file names on {} once, then follows changes. With administrator rights, this takes seconds and Windows asks first. Without them, it opens every folder and can take a minute or more.",
             listed(&setup.drives)
         )))
-        .child(text("Folders to leave out").font(k.ty.ui).color(k.c.text_base).pt(6.0))
+        .child(text("Folders to skip").font(k.ty.ui).color(k.c.text_base).pt(6.0))
         .child(
             TextInput::new(&setup.folders)
-                .label("Folders to leave out")
+                .label("Folders to skip")
                 .placeholder(r"node_modules, C:\Windows")
                 .width(Some(560.0))
                 .on_edit(|s: &mut State| match &mut s.finder.setup {
@@ -334,8 +334,8 @@ fn setup(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("leave-out"),
         )
-        .child(toggle("Leave out hidden files", "hidden", setup.hidden, |setup| setup.hidden = !setup.hidden, k))
-        .child(toggle("Leave out system files, such as the page file", "system", setup.system, |setup| setup.system = !setup.system, k));
+        .child(toggle("Skip hidden files", "hidden", setup.hidden, |setup| setup.hidden = !setup.hidden, k))
+        .child(toggle("Skip system files, such as the page file", "system", setup.system, |setup| setup.system = !setup.system, k));
     if let Some(error) = &setup.error {
         page = page.child(text(error.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap());
     }
@@ -442,8 +442,8 @@ fn confirm_dialog(removal: &Removal, k: &Kit, layer: &mut Vec<El>) {
 
 fn syntax_dialog(k: &Kit, layer: &mut Vec<El>) {
     const SYNTAX: [(&str, &str); 19] = [
-        ("report 2024", "Names with both, in any order"),
-        ("jpg | png    !draft", "Either one, and names without a word"),
+        ("report 2024", "Names that contain both words, in any order"),
+        ("jpg | png    !draft", "Either word, and names without a word"),
         ("\"annual report\"    <a | b> c", "Words that belong together, and groups"),
         ("*.mp4    img_??.png", "Any characters, or exactly one each"),
         (r"C:\Users\ invoice", "Only below a folder"),
@@ -490,7 +490,7 @@ pub fn more_items(s: &State, menu: PopupMenu) -> PopupMenu {
     menu.item(PopupItem::new("background", "Keep running in the tray").checked(s.settings.keeps_in_tray))
         .item(PopupItem::new("autostart", "Start with Windows").checked(s.starts_with_windows()))
         .submenu("Keys that open the search", hotkeys)
-        .item(PopupItem::new("setup", "Folders to leave out..."))
+        .item(PopupItem::new("setup", "Folders to skip..."))
         .item(PopupItem::new("rebuild", "Rebuild the index").key_equivalent("f5".parse().expect("F5 is a key")).enabled(s.finder.live().is_some() && s.finder.building.is_none()))
         .separator()
 }

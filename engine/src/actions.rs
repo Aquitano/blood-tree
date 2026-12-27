@@ -209,7 +209,7 @@ pub fn properties(path: &Path) -> Result<(), ActionError> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: `wide` is NUL-terminated, and the window and page name are optional.
     let shown = unsafe { SHObjectProperties(std::ptr::null_mut(), SHOP_FILEPATH as u32, wide.as_ptr(), std::ptr::null()) };
-    if shown != 0 { Ok(()) } else { Err(ActionError::Failed(format!("Windows could not show the properties of {}", path.display()))) }
+    if shown != 0 { Ok(()) } else { Err(ActionError::Failed(format!("Windows could not open Properties for {}", path.display()))) }
 }
 
 #[cfg(target_os = "macos")]

@@ -88,7 +88,7 @@ impl Finder {
         let removal = self.with_index(|index| {
             let is_going = |id: ItemId| self.selection.contains(id) || index.ancestors(id).any(|up| self.selection.contains(up));
             if index.virtual_disks().into_iter().any(is_going) {
-                return Some(Err("This holds the disk of Docker or a Linux system, which must not be deleted by hand."));
+                return Some(Err("This holds a Docker or Linux disk. Do not delete it by hand."));
             }
             let is_inner = |id: ItemId| index.ancestors(id).any(|up| self.selection.contains(up));
             // A drive has no folder above it, and does not fit in the recycle bin.
@@ -99,7 +99,7 @@ impl Finder {
                 paths: ids.into_iter().map(|id| PathBuf::from(index.path(id))).collect(),
             }))
         });
-        removal.unwrap_or(Err("Nothing here can be deleted. A drive has to stay."))
+        removal.unwrap_or(Err("Nothing here can be deleted. A drive must stay."))
     }
 }
 
@@ -136,7 +136,7 @@ impl State {
                 [one] => name_of(one),
                 several => format!("{} of {} items", several.len(), paths.len()),
             };
-            Err(format!("{who} could not be moved to the {BIN}. A program may still use it, or it takes administrator rights."))
+            Err(format!("{who} could not be moved to the {BIN}. A program may still be using it, or Windows may require administrator rights."))
         });
     }
 }

@@ -219,7 +219,7 @@ impl Modifiers {
 }
 
 fn no_value(word: &Word, key: &str) -> QueryError {
-    word.error(format!("Write a value straight after \"{key}:\""))
+    word.error(format!("Enter a value directly after \"{key}:\""))
 }
 
 /// `key:value`, but not `C:\` or a time.
@@ -250,7 +250,7 @@ fn parse_regex(word: &Word, text: &str) -> Result<Test, QueryError> {
 fn parse_key(word: &Word, key: &str, value: &str, now: &Zoned, dialect: Dialect) -> Result<Test, QueryError> {
     let needs_live = matches!(key, "parent" | "infolder" | "child" | "childcount" | "childfilecount" | "childfoldercount" | "dupe" | "namedupe" | "sizedupe");
     if needs_live && dialect != Dialect::Live {
-        return Err(word.error(format!("Only the live search knows \"{key}:\", not a scan")));
+        return Err(word.error(format!("Only live search supports \"{key}:\", not a scan")));
     }
     // Everything's lists of file types, and what needs no value.
     match (key, value) {
@@ -323,7 +323,7 @@ fn parse_key(word: &Word, key: &str, value: &str, now: &Zoned, dialect: Dialect)
         "childfilecount" => numbers().map(|n| Test::ChildCount(Children::Files, n)),
         "childfoldercount" => numbers().map(|n| Test::ChildCount(Children::Folders, n)),
         "dc" | "datecreated" | "da" | "dateaccessed" => Err(word.error("Only the date modified is known. Use dm:")),
-        _ => Err(word.error(format!("There is no filter called \"{key}:\". Put the word in quotes to search for it as a name"))),
+        _ => Err(word.error(format!("Unknown filter \"{key}:\". Put the word in quotes to search for it as a name"))),
     }
 }
 
@@ -394,7 +394,7 @@ fn parse_kind(word: &Word, text: &str) -> Result<Kind, QueryError> {
     };
     Kind::ALL.into_iter().find(is_wanted).ok_or_else(|| {
         let known: Vec<_> = Kind::ALL.iter().map(|k| k.label().to_ascii_lowercase()).collect();
-        word.error(format!("There is no kind \"{text}\". Use one of {}", known.join(", ")))
+        word.error(format!("Unknown kind \"{text}\". Use one of {}", known.join(", ")))
     })
 }
 
@@ -447,7 +447,7 @@ fn comparison_at(text: &str) -> Option<(Comparison, usize)> {
 
 fn parse_comparison(word: &Word, field: &str, comparison: Comparison, value: &str, now: &Zoned) -> Result<Test, QueryError> {
     if value.is_empty() {
-        return Err(word.error("Write the value straight after the sign, for example >=500m"));
+        return Err(word.error("Enter the value directly after the sign, for example >=500m"));
     }
     let size = || parse_size(value).ok_or_else(|| word.error(format!("\"{value}\" is not a size. Try 500m or 1g")));
     match field {

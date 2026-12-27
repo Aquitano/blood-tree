@@ -17,14 +17,14 @@ pub fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .key("speed-body")
         .gap(10.0)
         .child(line(if choice.is_declined {
-            "The fast scan did not start, because administrator rights were declined."
+            "The fast scan did not start because administrator rights were declined."
         } else {
-            "The fast scan takes seconds, but Windows allows it only for administrators and will ask you first."
+            "The fast scan takes seconds. Windows asks for administrator rights before it starts."
         }))
-        .child(line("The normal scan opens every folder, which can take minutes and slow other programs down."))
+        .child(line("The normal scan opens every folder. It can take minutes and slow other programs down."))
         .child(
             Checkbox::new(choice.is_remembered)
-                .label("Remember my choice")
+                .label("Remember this choice")
                 .on_toggle(State::toggle_remembered)
                 .build(k)
                 .key(REMEMBER_BOX),
@@ -44,7 +44,7 @@ pub fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                         .key(FAST_BUTTON),
                 ),
         );
-    Dialog::new("speed", format!("How should {drive} be scanned?"))
+    Dialog::new("speed", format!("How do you want to scan {drive}?"))
         .open(true)
         .width(460.0)
         .fit()
@@ -65,16 +65,16 @@ pub fn keys_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         ("Double-click in the map".to_owned(), "Show only that folder in the map".to_owned()),
         ("Backspace".to_owned(), "Go one folder up in the map".to_owned()),
         ("Alt+Left, Alt+Right".to_owned(), "Go back and forward in the map".to_owned()),
-        (format!("{ctrl}+click, Shift+click"), "Select several".to_owned()),
-        (format!("{ctrl}+A"), "Select everything in the folder".to_owned()),
+        (format!("{ctrl}+click, Shift+click"), "Select multiple items".to_owned()),
+        (format!("{ctrl}+A"), "Select all items in the folder".to_owned()),
         ("Left, Right".to_owned(), "Close and open a folder in the list".to_owned()),
         ("Letters".to_owned(), "Jump to a name".to_owned()),
         (format!("{ctrl}+F"), "Search all files".to_owned()),
         (format!("{ctrl}+1 to {ctrl}+5"), "Switch between the tabs".to_owned()),
         (format!("{ctrl}+C"), "Copy the paths".to_owned()),
         (format!("{ctrl}+E"), format!("Show in {FILE_MANAGER}")),
-        ("Alt+Enter".to_owned(), "Show the properties".to_owned()),
-        ("Delete".to_owned(), format!("Move to the {BIN}, after asking")),
+        ("Alt+Enter".to_owned(), "Open Properties".to_owned()),
+        ("Delete".to_owned(), format!("Move to the {BIN} after confirmation")),
         ("F5".to_owned(), "Scan again".to_owned()),
     ];
     let body = col().key("keys-body").gap(5.0).children(keys.map(|(key, action)| {
@@ -113,13 +113,13 @@ pub fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if ids.len() > MOST_NAMED {
         paths = paths.child(muted(format!("and {} more", crate::format::count((ids.len() - MOST_NAMED) as u64))));
     }
-    let mut body = col().key("confirm-body").gap(10.0).child(paths).child(muted(format!("This moves {what} ({total}) to the {BIN}. The space is free once you empty it.")));
+    let mut body = col().key("confirm-body").gap(10.0).child(paths).child(muted(format!("This moves {what} ({total}) to the {BIN}. The space is free after you empty it.")));
     let lost = s.lost_with(ids);
     if lost > 0 {
-        body = body.child(text(format!("This takes every copy of {}.", counted(lost as u64, "file"))).font(k.ty.ui).color(k.c.danger.fg).wrap());
+        body = body.child(text(format!("This also moves every copy of {}.", counted(lost as u64, "file"))).font(k.ty.ui).color(k.c.danger.fg).wrap());
     }
     if confirm.staying > 0 {
-        body = body.child(muted(format!("{} must not be deleted and will stay.", counted(confirm.staying as u64, "selected item"))));
+        body = body.child(muted(format!("{} must stay and will not be deleted.", counted(confirm.staying as u64, "selected item"))));
     }
     let body = body.child(
         row()

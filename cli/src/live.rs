@@ -34,7 +34,7 @@ fn file() -> Result<PathBuf> {
 fn open_saved() -> Result<Live> {
     let file = file()?;
     if !file.exists() {
-        bail!("There is no live index yet. Run bt index once to build it");
+        bail!("No live index exists yet. Run bt index to build it");
     }
     let live = Live::open(&file).with_context(|| format!("{} cannot be used, so run bt index to build it again", file.display()))?;
     live.catch_up_once();
@@ -54,7 +54,7 @@ pub fn search<W: Write>(show: &mut Show<W>, options: &Options, query: String, so
     let answer = ask(&request)?;
     show.found(&request.query, &answer)?;
     for (drive, _) in answer.drives.iter().filter(|(_, health)| *health == Health::Outdated) {
-        anstream::eprintln!("What is found on {drive} may be out of date, because too much changed while nobody watched. An open window reads the drive again by itself. Without one, run bt index.");
+        anstream::eprintln!("Results on {drive} may be out of date, because too much changed while blood-tree was not running. An open window reads the drive again by itself. Without one, run bt index.");
     }
     Ok(())
 }
@@ -70,11 +70,11 @@ pub fn status<W: Write>(show: &mut Show<W>) -> Result<()> {
 
 pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<String>, no_admin: bool) -> Result<()> {
     if pipe::is_running() {
-        bail!("The blood-tree window keeps the index right now. Press F5 there, or quit it first");
+        bail!("The blood-tree window is using the index. Press F5 there, or quit it from the tray first");
     }
     let drives = if drives.is_empty() { index::followed_drives() } else { drives.iter().map(|d| d.trim_end_matches('\\').to_uppercase()).collect() };
     if drives.is_empty() {
-        bail!("No built-in NTFS drive keeps a journal, so there is nothing to follow");
+        bail!("No built-in NTFS drive has a change journal, so there is nothing to follow");
     }
     let excluded = if without.is_empty() { Excluded::of_this_user() } else { Excluded { folders: without, system: true, hidden: false } };
     let bar = spinner(format!("Waiting for administrator rights to read {}", drives.join(" and ")));
@@ -85,7 +85,7 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     drop(bar);
     live.catch_up_once();
     if pipe::is_running() {
-        bail!("A blood-tree window was opened in the meantime and keeps its own index, so this one was not saved");
+        bail!("A blood-tree window opened in the meantime and uses its own index, so this one was not saved");
     }
     live.save()?;
     show.index_state(&pipe::answer(&live, &everything())?)?;

@@ -148,20 +148,20 @@ impl State {
     /// Why an item has to stay, or nothing when the window may offer to delete it.
     fn reason_to_stay(&self, id: NodeId) -> Option<&'static str> {
         let (Some(tree), Some(suggestions)) = (self.tree(), &self.cleanup.groups) else {
-            return Some("Still checking what must not be deleted. Try again in a moment.");
+            return Some("Still checking which items must stay. Try again in a moment.");
         };
         let holds = |kept: &NodeId| std::iter::successors(Some(*kept), |&at| tree.parent(at)).any(|at| at == id);
         if id == ROOT {
-            Some("The folder that was scanned cannot be deleted here.")
+            Some("You cannot delete the scanned folder here.")
         } else if self.is_saved {
-            Some("This scan was read from a file, so nothing can be deleted from here.")
+            Some("This scan came from a file, so you cannot delete items from it.")
         } else if !self.leaving.is_empty() {
-            Some("Other items are still being deleted.")
+            Some("Other items are still being moved.")
         } else if tree.path(id).to_string_lossy().contains(char::REPLACEMENT_CHARACTER) {
             // The scan keeps names as text, so nothing on the disk has this path.
-            Some("The name is not valid text, so this cannot be deleted here.")
+            Some("This name is not valid text, so you cannot delete it here.")
         } else if suggestions.iter().flat_map(|s| &s.keep).any(holds) {
-            Some("This holds the disk of Docker or a Linux system, which must not be deleted by hand.")
+            Some("This holds a Docker or Linux disk. Do not delete it by hand.")
         } else {
             None
         }
@@ -324,7 +324,7 @@ pub fn without_missing(report: &Report, ids: Vec<NodeId>) -> Removed {
         [one] => Some(report.tree.name(*one).to_owned()),
         several => Some(format!("{} of {}", several.len(), counted(count as u64, "item"))),
     };
-    let error = who.map(|who| format!("{who} could not be moved to the {BIN}. A program may still use it, or it takes administrator rights."));
+    let error = who.map(|who| format!("{who} could not be moved to the {BIN}. A program may still be using it, or Windows may require administrator rights."));
     if gone.is_empty() {
         return Removed { gone, left: None, error };
     }
