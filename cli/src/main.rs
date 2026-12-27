@@ -17,6 +17,8 @@ use blood_tree_engine::report::Report;
 use blood_tree_engine::scan::Tree;
 use blood_tree_engine::{snapshot, volumes};
 use clap::Parser;
+#[cfg(windows)]
+use clap::{CommandFactory, error::ErrorKind};
 use jiff::Timestamp;
 
 use args::{Cli, Command, Output};
@@ -30,6 +32,11 @@ fn main() -> ExitCode {
         return code;
     }
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(cli.command, Some(Command::Search { .. } | Command::Index { .. })) && (cli.options.from.is_some() || !cli.options.exclude.is_empty()) {
+        let message = "--from and --exclude are for scans, and the live index is not one. Use bt index --without to leave out folders";
+        Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
+    }
     // Building the pool fails only when it already exists, and nothing has used it yet.
     let _ = rayon::ThreadPoolBuilder::new().num_threads(cli.options.threads).build_global();
     match run(cli) {

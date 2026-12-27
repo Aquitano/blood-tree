@@ -35,7 +35,7 @@ pub fn open(s: &mut State, paths: Vec<PathBuf>, special: Vec<Item>, can_remove: 
     if is_one {
         first.push(Item::new("terminal", "Open terminal here"));
     }
-    if is_one && cfg!(target_os = "macos") {
+    if is_one && has_properties(s) {
         last.push(Item::new("properties", "Properties").keys("alt+enter"));
     }
     let remove = Item::new("trash", several(&format!("Move to {BIN}..."), &format!("Move # items to {BIN}..."))).keys("delete");
@@ -50,12 +50,13 @@ pub fn open(s: &mut State, paths: Vec<PathBuf>, special: Vec<Item>, can_remove: 
         picked => pick(s, picked, tx),
     };
     #[cfg(windows)]
-    explorer(s, paths, groups, at.into(), tx, on_pick);
-    #[cfg(not(windows))]
-    ours(s, groups, at.into(), tx, on_pick);
+    if let Some(app) = explorer_app(s) {
+        return explorer(app, paths, groups, at.into(), tx, on_pick);
+    }
+    ours(groups, at.into(), tx, on_pick);
 }
 
-fn ours(_: &mut State, groups: Vec<Vec<Item>>, at: PopupAnchor, tx: &mut Tx, on_pick: impl Fn(&mut State, &str, &mut Tx) + 'static) {
+fn ours(groups: Vec<Vec<Item>>, at: PopupAnchor, tx: &mut Tx, on_pick: impl Fn(&mut State, &str, &mut Tx) + 'static) {
     let mut menu = PopupMenu::new();
     for (at, group) in groups.into_iter().filter(|group| !group.is_empty()).enumerate() {
         if at > 0 {
@@ -76,13 +77,27 @@ fn ours(_: &mut State, groups: Vec<Vec<Item>>, at: PopupAnchor, tx: &mut Tx, on_
     });
 }
 
+/// Whether our menu has to offer Properties. Explorer's has its own, and Linux has none.
 #[cfg(windows)]
-fn explorer(s: &mut State, paths: Vec<PathBuf>, groups: Vec<Vec<Item>>, at: PopupAnchor, tx: &mut Tx, on_pick: impl Fn(&mut State, &str, &mut Tx) + Send + 'static) {
-    use blood_tree_engine::{elevation, shell_menu};
+fn has_properties(s: &State) -> bool {
+    explorer_app(s).is_none()
+}
 
-    let app = s.finder.app().filter(|_| !elevation::is_elevated());
-    // Explorer's items would start programs with the rights of this one.
-    let Some(app) = app else { return ours(s, groups, at, tx, on_pick) };
+#[cfg(not(windows))]
+fn has_properties(_: &State) -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// What Explorer's menu needs, or nothing where its items would start programs with the rights of an administrator.
+#[cfg(windows)]
+fn explorer_app(s: &State) -> Option<rune::AppHandle<State>> {
+    s.finder.app().filter(|_| !blood_tree_engine::elevation::is_elevated())
+}
+
+#[cfg(windows)]
+fn explorer(app: rune::AppHandle<State>, paths: Vec<PathBuf>, groups: Vec<Vec<Item>>, at: PopupAnchor, tx: &mut Tx, on_pick: impl Fn(&mut State, &str, &mut Tx) + Send + 'static) {
+    use blood_tree_engine::shell_menu;
+
     let title = |item: &Item| if item.keys.is_empty() { item.title.clone() } else { format!("{}\t{}", item.title, key_text(item.keys)) };
     let item = |item: Item| shell_menu::Item { title: title(&item), id: item.id.to_owned(), is_enabled: item.is_enabled };
     let groups = groups.into_iter().map(|group| group.into_iter().map(item).collect()).collect();
@@ -103,6 +118,9 @@ fn explorer(s: &mut State, paths: Vec<PathBuf>, groups: Vec<Vec<Item>>, at: Popu
 /// `mod+e` as people write it.
 #[cfg(windows)]
 pub fn key_text(keys: &str) -> String {
-    let word = |key: &str| if key == "mod" { "Ctrl".to_owned() } else { key[..1].to_uppercase() + &key[1..] };
+    let word = |key: &str| {
+        let mut letters = key.chars();
+        if key == "mod" { "Ctrl".to_owned() } else { letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect() }
+    };
     keys.split('+').map(word).collect::<Vec<_>>().join("+")
 }

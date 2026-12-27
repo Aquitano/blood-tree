@@ -67,6 +67,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_layout(|s: &mut State, [_, _, w, _]| s.set_widths(w, s.settings.divider))
         .on_drop_files(|s: &mut State, paths, _| {
             if let Some(folder) = paths.iter().find(|p| p.is_dir()) {
+                if s.finder.is_open {
+                    s.open_finder(false);
+                }
                 s.scan_picked(folder.clone());
             }
         })

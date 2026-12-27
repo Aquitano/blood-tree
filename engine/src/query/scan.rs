@@ -6,7 +6,7 @@ use std::path::MAIN_SEPARATOR_STR;
 use jiff::tz::TimeZone;
 use rayon::prelude::*;
 
-use super::{Pattern, Query, Test, file_contains, utf16_len};
+use super::{Pattern, Query, Test, utf16_len};
 use crate::names::{NameIndex, fold};
 use crate::report::{Report, id_runs, keep_largest};
 use crate::scan::{NodeId, ROOT, Tree};
@@ -127,7 +127,7 @@ impl Test {
             Test::PathLength(bounds) => bounds.contains(&(item.folder.units + utf16_len(item.name))),
             Test::Empty { .. } => item.tree.is_dir(item.id) && node.files == 0 && node.dirs == 0 && !item.tree.is_link(item.id) && !item.tree.is_unreadable(item.id),
             Test::Depth(bounds) => bounds.contains(&(std::iter::successors(item.tree.parent(item.id), |&up| item.tree.parent(up)).count() as u64)),
-            Test::Content { text, case } => !item.tree.is_dir(item.id) && file_contains(&item.tree.path(item.id), text, *case),
+            Test::Content(content) => !item.tree.is_dir(item.id) && content.is_in_file(&item.tree.path(item.id)),
             _ => unreachable!("the parser keeps these for the live index"),
         }
     }

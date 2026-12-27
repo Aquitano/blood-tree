@@ -1,6 +1,7 @@
 //! The search language of WizTree and Everything plus words that are easier to remember.
 //! `cli/README.md` lists every term.
 
+mod content;
 mod moment;
 mod parse;
 mod pattern;
@@ -15,6 +16,7 @@ use jiff::tz::TimeZone;
 use crate::kind::{Kind, extension};
 use crate::names::{Needle, fold};
 use crate::scan::Flags;
+pub(crate) use content::Content;
 pub use parse::parse_size;
 pub(crate) use pattern::Pattern;
 pub use scan::Matches;
@@ -135,11 +137,12 @@ pub(crate) enum Test {
     Attributes(Flags),
     /// Folders between the item and its drive.
     Depth(Bounds),
-    /// The text inside a file, in lowercase unless case matters.
-    Content { text: String, case: bool },
+    Content(Content),
     // Only the live index answers these.
     /// Directly in the folder with this path.
     Parent(String),
+    /// Directly in a folder whose path, with a separator at the end, ends with this.
+    DirectlyIn(Needle),
     /// Holds an item with such a name.
     Child(Pattern),
     ChildCount(Children, Bounds),
@@ -199,7 +202,7 @@ impl Test {
         let useful = |needle: Needle| (!needle.is_empty()).then(|| vec![needle]);
         match self {
             Test::Name(Pattern::Text(needle)) => Some((useful(needle.clone())?, true)),
-            Test::Name(Pattern::Exact(exact)) => Some((useful(Needle::new(&fold(&exact.text), false, false))?, false)),
+            Test::Name(Pattern::Exact(exact)) => Some((useful(exact.needle())?, false)),
             Test::Name(Pattern::Wildcards(wildcards)) | Test::Path(Pattern::Wildcards(wildcards)) => Some((useful(wildcards.needle.clone()?)?, false)),
             Test::Extension(wanted) if wanted.iter().all(|w| !w.is_empty()) => {
                 Some((wanted.iter().map(|w| Needle::new(&fold(&format!(".{w}")), false, true)).collect(), false))
@@ -211,7 +214,7 @@ impl Test {
     /// How expensive the test is, so cheap ones can rule an item out first.
     fn cost(&self) -> u8 {
         match self {
-            Test::Content { .. } => 4,
+            Test::Content(_) => 4,
             Test::Path(_) | Test::Inside(_) | Test::PathLength(_) | Test::Depth(_) => 3,
             Test::Name(Pattern::Regex(_) | Pattern::Wildcards(_) | Pattern::Exact(_)) => 2,
             Test::Name(_) | Test::NoExtension | Test::Extension(_) | Test::Kind(_) | Test::NameLength(_) | Test::TimeOfDay(_) => 1,
@@ -250,34 +253,6 @@ impl Test {
             Test::Attributes(wanted) => flags.0 & wanted.0 == wanted.0,
             _ => return None,
         })
-    }
-}
-
-/// Whether a file holds the text as UTF-8 or UTF-16. A file that cannot be read holds nothing.
-pub(crate) fn file_contains(path: &std::path::Path, text: &str, case: bool) -> bool {
-    use std::io::Read;
-
-    const PIECE: usize = 1 << 20;
-    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let finders = [text.as_bytes(), &wide].map(memchr::memmem::Finder::new);
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut piece = vec![0; PIECE + wide.len()];
-    let mut kept = 0;
-    loop {
-        let Ok(read) = file.read(&mut piece[kept..]) else { return false };
-        if read == 0 {
-            return false;
-        }
-        let end = kept + read;
-        if !case {
-            piece[kept..end].make_ascii_lowercase();
-        }
-        if finders.iter().any(|finder| finder.find(&piece[..end]).is_some()) {
-            return true;
-        }
-        // The text may begin in this piece and end in the next one.
-        kept = end.min(wide.len());
-        piece.copy_within(end - kept..end, 0);
     }
 }
 
@@ -382,6 +357,10 @@ mod tests {
             ("<=2026/01/01 <da|noext>", &["da", "dab.txt", "noext"]),
             ("case:DANCE", &["DANCE.mp3"]),
             ("case:dance", &["dance hits"]),
+            ("case:DA*", &["DANCE.mp3"]),
+            ("case:*.txt", &["a=0b.txt", "dab.txt", "one two.txt"]),
+            ("diacritics:unicode*", &[]),
+            ("diacritics:ünicode*", &["ünicode.TXT"]),
             ("ww:da", &["da"]),
             ("startwith:one", &["one two.txt"]),
             ("endwith:two.txt", &["one two.txt"]),
@@ -416,11 +395,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let long = "x".repeat((1 << 20) - 3) + "Needle in a file";
         let wide: Vec<u8> = "a needle".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        for (name, text) in [("across.txt", long.as_bytes()), ("wide.txt", &wide), ("other.txt", b"nothing")] {
+        let polish: Vec<u8> = "zaŻółĆ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // Longer as UTF-8 than as UTF-16, and only its last byte is in the second piece.
+        let japanese = "x".repeat((1 << 20) - 1) + "日本";
+        for (name, text) in [("across.txt", long.as_bytes()), ("wide.txt", &wide), ("polish.txt", &polish), ("japanese.txt", japanese.as_bytes()), ("other.txt", b"nothing")] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
         let r = Report::scan(dir.path(), |_| true).unwrap();
-        assert_eq!(found(&r, "content:NEEDLE"), ["across.txt", "wide.txt"]);
+        for (query, expected) in [
+            ("content:NEEDLE", &["across.txt", "wide.txt"][..]),
+            ("case-content:Needle", &["across.txt"]),
+            ("content:ZAŻółĆ", &["polish.txt"]),
+            ("content:łć", &[]),
+            ("content:日本", &["japanese.txt"]),
+        ] {
+            assert_eq!(found(&r, query), expected, "{query}");
+        }
     }
 
     #[test]

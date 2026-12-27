@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use super::change::Link;
 use super::journal::{Change, Journal, Lost, Seen};
 use super::pipe::{self, HelperError};
-use super::{Excluded, FileError, Index, ItemId, Slot, Source, VOLUME_SHIFT, Volume};
+use super::{Excluded, FileError, Index, ItemId, MOST_VOLUMES, Slot, Source, VOLUME_SHIFT, Volume};
 use crate::scan::{Flags, Method, Progress, ROOT, ScanError, ScanOptions, Tree};
 use crate::volumes::{VolumeKind, volumes};
 
@@ -27,6 +27,8 @@ const LONGEST_WAIT: Duration = Duration::from_millis(500);
 const FILES_PER_LOCK: usize = 256;
 /// Windows keeps 32 MB of changes unless told otherwise. A new file is written well before they run out.
 const JOURNAL_BYTES_PER_SAVE: u64 = 8 << 20;
+/// The part of a file's number in the journal that is not its sequence.
+const FILE_NUMBER: u64 = (1 << 48) - 1;
 
 /// The drives that can be followed: built-in NTFS ones.
 pub fn followed_drives() -> Vec<String> {
@@ -72,10 +74,18 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
 /// Scans the drives into an index that [`Live::save`] will keep in `file`. Asks for administrator rights when those make it
 /// faster, unless `without_admin` says to take the slow way.
 pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<Live, HelperError> {
-    let index = if without_admin || is_fast(drives) {
-        scan(drives, excluded, on_progress).map_err(|error| HelperError::Failed(error.to_string()))?
+    let is_wanted = |drive: &&String| !excluded.folders.iter().any(|folder| folder.trim_end_matches('\\').eq_ignore_ascii_case(drive));
+    let drives: Vec<String> = drives.iter().filter(is_wanted).cloned().collect();
+    if drives.is_empty() {
+        return Err(HelperError::Failed("Every drive is left out, so there is nothing to list".to_owned()));
+    }
+    if drives.len() > MOST_VOLUMES {
+        return Err(HelperError::Failed(format!("The index holds up to {MOST_VOLUMES} drives, and these are {}. Leave some out, such as {}\\", drives.len(), drives[drives.len() - 1])));
+    }
+    let index = if without_admin || is_fast(&drives) {
+        scan(&drives, excluded, on_progress).map_err(|error| HelperError::Failed(error.to_string()))?
     } else {
-        pipe::scan_as_admin(drives, excluded, on_progress)?
+        pipe::scan_as_admin(&drives, excluded, on_progress)?
     };
     Ok(Live::new(index, excluded.clone(), file.to_owned()))
 }
@@ -120,6 +130,8 @@ pub struct Live {
     health: Mutex<Vec<Health>>,
     is_stopped: AtomicBool,
     is_watched: AtomicBool,
+    /// Held while changes are taken in, which must not be saved half done.
+    taking_in: Mutex<()>,
     /// Wakes the follower early, and those who wait for it.
     rounds: (Mutex<Rounds>, Condvar),
 }
@@ -135,7 +147,7 @@ impl Live {
     /// `file` is where the index is kept.
     pub fn new(index: Index, excluded: Excluded, file: PathBuf) -> Live {
         let health = vec![Health::Live; index.volumes.len()];
-        Live { index: RwLock::new(index), excluded, file, health: Mutex::new(health), is_stopped: AtomicBool::new(false), is_watched: AtomicBool::new(false), rounds: Default::default() }
+        Live { index: RwLock::new(index), excluded, file, health: Mutex::new(health), is_stopped: AtomicBool::new(false), is_watched: AtomicBool::new(false), taking_in: Mutex::new(()), rounds: Default::default() }
     }
 
     pub fn open(file: &Path) -> Result<Live, FileError> {
@@ -239,6 +251,7 @@ impl Live {
     }
 
     fn catch_up(&self, journals: &mut [Option<Journal>], on_event: &dyn Fn(Event)) -> bool {
+        let _taking_in = self.taking_in.lock().unwrap_or_else(PoisonError::into_inner);
         let before = (self.read().version, self.health());
         for (at, journal) in journals.iter_mut().enumerate() {
             let volume = self.read().volumes[at].clone();
@@ -279,7 +292,8 @@ impl Live {
             while !is_done && changed.len() < MOST_AT_ONCE && !self.is_stopped.load(Relaxed) {
                 let changes = journal.read(&mut volume)?;
                 is_done = changes.is_empty();
-                for change in changes {
+                // The scan leaves out files with larger numbers too, which only a drive with 268 million files has.
+                for change in changes.into_iter().filter(|change| (change.file & FILE_NUMBER) >> VOLUME_SHIFT == 0) {
                     let known = changed.entry(change.file).or_insert(change);
                     if known.parent != change.parent {
                         also_in.entry(change.file).or_default().push(known.parent);
@@ -287,7 +301,10 @@ impl Live {
                     (known.parent, known.reason) = (change.parent, known.reason | change.reason);
                 }
             }
-            self.take_in(at, journal, changed, &also_in);
+            if !self.take_in(at, journal, changed, &also_in) {
+                // The next start begins with the same changes.
+                return Ok(());
+            }
             self.change(|index| index.volumes[at as usize].next = volume.next);
             if is_done || self.is_stopped.load(Relaxed) {
                 return Ok(());
@@ -296,7 +313,8 @@ impl Live {
     }
 
     /// Brings the changed files up to date. What a change was hardly matters, because each file is asked what it is now.
-    fn take_in(&self, volume: u32, journal: &Journal, changed: HashMap<u64, Change>, also_in: &HashMap<u64, Vec<u64>>) {
+    /// Returns whether it was done before [`Live::stop`].
+    fn take_in(&self, volume: u32, journal: &Journal, changed: HashMap<u64, Change>, also_in: &HashMap<u64, Vec<u64>>) -> bool {
         let slot = |number: u64| volume << VOLUME_SHIFT | (number as u32 & ((1 << VOLUME_SHIFT) - 1));
         let is_known = |index: &Index, change: &Change| !index.items_at(slot(change.file)).is_empty();
         let (deleted, rest): (Vec<Change>, Vec<Change>) = changed.into_values().partition(Change::is_deleted);
@@ -337,8 +355,15 @@ impl Live {
                 arrived.push((slot, index.item_at(slot).map(|id| index.path(id)).unwrap_or_default()));
             }
         });
-        for (slot, path) in arrived {
-            self.add_inside(slot, Path::new(&path));
+        for (slot, path) in &arrived {
+            self.add_inside(*slot, Path::new(path));
+        }
+        if self.is_stopped.load(Relaxed) {
+            // Some may lack their contents, so they have to look new to whoever takes in these changes again.
+            self.in_steps(&arrived, |index, (slot, _)| index.update(*slot, &[], 0, 0, Flags::default()));
+            left.extend(arrived.iter().map(|(slot, _)| slot));
+            self.remove_inside(&left);
+            return false;
         }
 
         // Most changes happen where nobody searches, and those files are not even opened.
@@ -351,6 +376,7 @@ impl Live {
             self.apply(index, slot(change.file), seen);
         });
         self.remove_inside(&left);
+        true
     }
 
     fn remove_inside(&self, folders: &[Slot]) {
@@ -373,7 +399,7 @@ impl Live {
             }
             Seen::Hidden => return None,
         };
-        let links = look.links.iter().map(|(parent, name)| Link { parent: slot >> VOLUME_SHIFT << VOLUME_SHIFT | parent, name });
+        let links = look.links.iter().filter(|(parent, _)| parent >> VOLUME_SHIFT == 0).map(|(parent, name)| Link { parent: slot >> VOLUME_SHIFT << VOLUME_SHIFT | parent, name });
         let is_listed = |link: &Link| {
             let above = index.item_at(link.parent);
             above.is_some_and(|above| index.is_dir(above) && !self.excluded.has(link.name, look.flags, || index.path(above)))
@@ -422,6 +448,7 @@ impl Live {
 
     /// Saving gives items new numbers, which `on_event` hears of.
     pub fn save_with(&self, on_event: &dyn Fn(Event)) -> io::Result<()> {
+        let _taking_in = self.taking_in.lock().unwrap_or_else(PoisonError::into_inner);
         let _saving = saving();
         self.write(on_event)
     }
@@ -631,6 +658,25 @@ mod tests {
         fs::rename(inside("node_modules/pkg"), inside("listed/pkg")).unwrap();
         let back = [("listed/old", 0), ("listed/back", 8), ("listed/back/deep", 2), ("listed/back/deep/b ü.txt", 2), ("listed/back/again.txt", 6), ("listed/pkg", 4), ("listed/pkg/in.js", 4)];
         expect(&back, "and came back with its contents");
+
+        // Quitting while a folder that came is still being read.
+        fs::rename(inside("listed/pkg"), inside("node_modules/pkg")).unwrap();
+        expect(&back[..5], "it went again");
+        let mut volume = live.read().volumes[0].clone();
+        let journal = Journal::open(&drive).unwrap();
+        fs::rename(inside("node_modules/pkg"), inside("listed/pkg")).unwrap();
+        let mut changed = HashMap::new();
+        let is_pkg = |seen: &Seen| matches!(seen, Seen::There(look) if look.links.iter().any(|(_, name)| name == "pkg"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !changed.values().any(|change: &Change| change.is_dir() && is_pkg(&journal.look(change.file))) {
+            assert!(Instant::now() < deadline, "the journal never told of the folder");
+            changed.extend(journal.read(&mut volume).unwrap().into_iter().map(|change| (change.file, change)));
+        }
+        live.stop();
+        assert!(!live.take_in(0, &journal, changed, &HashMap::new()));
+        assert!(!listed().iter().any(|(path, _)| path.contains("pkg")), "without its contents it is not listed");
+        live.is_stopped.store(false, Relaxed);
+        expect(&back, "the next start reads it whole");
 
         fs::remove_dir_all(inside("listed/back")).unwrap();
         live.save().unwrap();

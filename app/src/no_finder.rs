@@ -44,6 +44,8 @@ impl Finder {
 impl State {
     pub fn start_finder(&mut self) {}
 
+    pub fn open_finder(&mut self, _: bool) {}
+
     pub fn finder_key(&mut self, _: &KeyEvent, _: &mut Tx) -> Option<bool> {
         None
     }

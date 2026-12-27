@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use blood_tree_engine::index::{self, Event, Excluded, Health, Live, pipe};
+use blood_tree_engine::index::pipe::{self, HelperError};
+use blood_tree_engine::index::{self, Event, Excluded, Health, Live};
 use blood_tree_engine::scan::Progress;
 use rune::TextEdit;
 
@@ -21,13 +22,27 @@ pub struct Setup {
 
 impl Setup {
     fn new(excluded: Excluded) -> Setup {
-        Setup { drives: index::followed_drives(), folders: TextEdit::new(excluded.folders.join(", ")), hidden: excluded.hidden, system: excluded.system, error: None }
+        Setup { drives: index::followed_drives(), folders: TextEdit::new(joined(&excluded.folders)), hidden: excluded.hidden, system: excluded.system, error: None }
     }
 
     fn excluded(&self) -> Excluded {
-        let folders = self.folders.text.split([',', ';']).map(|folder| folder.trim().trim_matches('"').to_owned());
-        Excluded { folders: folders.filter(|folder| !folder.is_empty()).collect(), hidden: self.hidden, system: self.system }
+        Excluded { folders: separated(&self.folders.text), hidden: self.hidden, system: self.system }
     }
+}
+
+/// Folders as one line of text. A name that holds a separator gets quotes, which no name can hold.
+fn joined(folders: &[String]) -> String {
+    let quoted = |folder: &String| if folder.contains([',', ';']) { format!("\"{folder}\"") } else { folder.clone() };
+    folders.iter().map(quoted).collect::<Vec<_>>().join(", ")
+}
+
+fn separated(text: &str) -> Vec<String> {
+    let mut in_quotes = false;
+    let folders = text.split(|c| {
+        in_quotes ^= c == '"';
+        !in_quotes && matches!(c, ',' | ';')
+    });
+    folders.map(|folder| folder.trim().trim_matches('"').trim().to_owned()).filter(|folder| !folder.is_empty()).collect()
 }
 
 pub struct Building {
@@ -52,6 +67,14 @@ impl Shared {
     pub fn set_live(&self, live: Option<Arc<Live>>) -> Option<Arc<Live>> {
         std::mem::replace(&mut self.live.write().unwrap_or_else(PoisonError::into_inner), live)
     }
+
+    /// Returns whether there was no index yet, and leaves a newer one alone.
+    fn set_first(&self, live: &Arc<Live>) -> bool {
+        let mut shared = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        let is_first = shared.is_none();
+        shared.get_or_insert_with(|| live.clone());
+        is_first
+    }
 }
 
 impl Finder {
@@ -75,10 +98,12 @@ impl Finder {
             std::thread::spawn(move || match Live::open(&file) {
                 Ok(live) => {
                     let live = Arc::new(live);
-                    // What changed since yesterday comes a moment later.
-                    shared.set_live(Some(live.clone()));
-                    send(Message::Loaded(Ok(live.clone())));
-                    follow(&live, &shared, send);
+                    // Someone may have had the drives read again in the meantime.
+                    if shared.set_first(&live) {
+                        // What changed since yesterday comes a moment later.
+                        send(Message::Loaded(Ok(())));
+                        follow(&live, &shared, send);
+                    }
                 }
                 Err(error) => send(Message::Loaded(Err(error.to_string()))),
             });
@@ -122,13 +147,14 @@ impl Finder {
                 !is_cancelled.load(Ordering::Relaxed)
             });
             match built {
+                _ if is_cancelled.load(Ordering::Relaxed) => send(Message::Built(Err(HelperError::Cancelled))),
                 Ok(live) => {
                     let live = Arc::new(live);
                     // From here on the old index is no longer written, so it cannot replace this one.
                     if let Some(old) = shared.set_live(Some(live.clone())) {
                         old.stop();
                     }
-                    send(Message::Built(Ok(live.clone())));
+                    send(Message::Built(Ok(())));
                     if let Err(error) = live.save() {
                         send(Message::Unsaved(error.to_string()));
                     }
@@ -179,5 +205,17 @@ pub fn teller(shared: &Shared, send: impl Fn(Message)) -> impl Fn(Event) {
             Event::Renumbered { from, to, new_ids } if is_shown => send(Message::Renumbered { from, to, new_ids }),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_survive_being_shown_as_text() {
+        let folders = [".git", r"D:\a, b", r"C:\x;y", r"C:\Windows"].map(String::from);
+        assert_eq!(separated(&joined(&folders)), folders);
+        assert_eq!(separated(r#" a ;; "b c",, "#), ["a", "b c"]);
     }
 }

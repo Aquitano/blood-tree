@@ -192,6 +192,11 @@ pub fn ask(request: &Request) -> Option<Result<Answer, QueryError>> {
     Some(answer.map_err(|(range, message)| QueryError { range, message }))
 }
 
+/// Whether a window runs, even one that has no index yet.
+pub fn is_running() -> bool {
+    open(&search_pipe()).is_ok()
+}
+
 /// Brings the running window to the front. Returns whether there is one.
 pub fn show() -> bool {
     let Ok(pipe) = open(&search_pipe()) else { return false };

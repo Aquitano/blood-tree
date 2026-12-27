@@ -378,7 +378,7 @@ fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
         s.search_everything();
         s.focus = Some(FIELD);
     };
-    let can_remove = s.finder.removal().is_some();
+    let can_remove = s.finder.removal().is_ok();
     menu::open(s, paths, special, can_remove, at, tx, move |s, picked, _| match (picked, &only) {
         ("inside", Some((path, _))) => search_in(s, path),
         ("beside", Some((_, file))) => search_in(s, &file.folder),

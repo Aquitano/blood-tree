@@ -7,7 +7,7 @@ use jiff::Zoned;
 
 use super::moment::{parse_age, parse_date, parse_moment, parse_period, parse_time, start_of};
 use super::pattern::{Exact, How, build_regex};
-use super::{Bounds, Children, Dialect, Expr, Pattern, QueryError, Test};
+use super::{Bounds, Children, Content, Dialect, Expr, Pattern, QueryError, Test};
 use crate::kind::Kind;
 use crate::names::{Needle, fold};
 use crate::scan::Flags;
@@ -202,8 +202,13 @@ impl Modifiers {
     fn text(&self, text: &str) -> Test {
         let text = &with_separators(text);
         let is_path = self.path.unwrap_or(text.contains(MAIN_SEPARATOR));
-        let pattern = if self.how != How::default() && !text.contains(['*', '?']) {
-            Pattern::Exact(Exact { text: text.clone(), how: self.how })
+        // `*` stays within one folder of the live index.
+        let folder = text.strip_suffix('*').filter(|folder| folder.ends_with(MAIN_SEPARATOR) && self.dialect == Dialect::Live && self.how == How::default());
+        if let Some(folder) = folder.map(|folder| folder.trim_start_matches('*')).filter(|folder| is_path && !folder.contains(['*', '?'])) {
+            return Test::DirectlyIn(Needle::new(&fold(folder), false, false));
+        }
+        let pattern = if self.how != How::default() {
+            Pattern::Exact(if is_path { Exact::path(text, self.how, self.dialect) } else { Exact::name(text, self.how) })
         } else if is_path {
             Pattern::path(text, self.dialect)
         } else {
@@ -219,7 +224,7 @@ fn no_value(word: &Word, key: &str) -> QueryError {
 
 /// `key:value`, but not `C:\` or a time.
 fn split_key(text: &str) -> Option<(&str, &str)> {
-    text.split_once(':').filter(|(key, _)| key.len() > 1 && key.bytes().all(|b| b.is_ascii_alphabetic()))
+    text.split_once(':').filter(|(key, _)| key.len() > 1 && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-'))
 }
 
 fn name_or_path(text: &str, dialect: Dialect) -> Test {
@@ -310,8 +315,7 @@ fn parse_key(word: &Word, key: &str, value: &str, now: &Zoned, dialect: Dialect)
             .map(Test::Attributes)
             .ok_or_else(|| word.error("Use the letters D, L, R, H, S, A, C, E, P or O after attrib:")),
         "content" | "case-content" => {
-            let case = key != "content";
-            Ok(Test::Content { text: if case { value.to_owned() } else { value.to_ascii_lowercase() }, case })
+            Content::new(value, key != "content").map(Test::Content).ok_or_else(|| word.error("This text is too long to look for in files"))
         }
         "parent" | "infolder" => Ok(Test::Parent(with_separators(value).trim_end_matches(MAIN_SEPARATOR).to_owned())),
         "child" => Ok(Test::Child(Pattern::name(value))),

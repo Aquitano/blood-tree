@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use super::names::{NameId, Reader, folded};
 use super::folders::Place;
 use super::{Index, Info, ItemId, NO_SLOT, Slot, VOLUME_SHIFT};
+use crate::cleanup::{VIRTUAL_DISKS, is_system_path};
 use crate::kind::extension;
 use crate::names::{Needle, fold};
-use crate::query::{Bounds, Children, Expr, Pattern, Query, Test, file_contains, utf16_len};
+use crate::query::{Bounds, Children, Content, Expr, Pattern, Query, Test, utf16_len};
 use crate::scan::Flags;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -104,7 +105,7 @@ enum Leaf<'q> {
     Depth(&'q Bounds, Vec<u32>),
     Parent(Option<Slot>),
     Items(ItemSet),
-    Content(&'q str, bool),
+    Content(&'q Content),
 }
 
 impl Index {
@@ -201,7 +202,7 @@ impl Index {
             Leaf::Depth(bounds, folders) => bounds.contains(&of_folder(folders)),
             Leaf::Parent(slot) => *slot == Some(parent),
             Leaf::Items(items) => items.has(id),
-            Leaf::Content(text, case) => !flags.has(Flags::DIR) && !flags.has(Flags::OFFLINE) && file_contains(Path::new(&self.path(id)), text, *case),
+            Leaf::Content(content) => !flags.has(Flags::DIR) && !flags.has(Flags::OFFLINE) && content.is_in_file(Path::new(&self.path(id))),
         };
         plan.check(&mut |leaf| Some(on_item(leaf))) == Some(true)
     }
@@ -215,7 +216,11 @@ impl Index {
             Test::PathLength(bounds) => Leaf::PathLength(bounds, self.pass_down(0, |name| utf16_len(name) as u32 + 1, |above, own| above + own)),
             Test::Depth(bounds) => Leaf::Depth(bounds, self.pass_down(0, |_| 1, |above, own| above + own)),
             Test::Parent(path) => Leaf::Parent(self.find_folder(path)),
-            Test::Content { text, case } => Leaf::Content(text, *case),
+            Test::DirectlyIn(needle) => {
+                let names: Vec<&str> = str::from_utf8(needle.bytes()).unwrap_or_default().trim_end_matches('\\').split('\\').collect();
+                Leaf::In(self.only(&self.folders_at(&names)))
+            }
+            Test::Content(content) => Leaf::Content(content),
             Test::Child(Pattern::Text(needle)) if !needle.is_empty() => {
                 Leaf::Items(ItemSet::from_ids(count, self.named(needle).into_par_iter().filter_map(|id| self.parent(id))))
             }
@@ -303,6 +308,14 @@ impl Index {
         ids.extend((self.sorted_len()..self.all_ids().end).filter(|&id| needle.is_in(&folded(self.name(id)))));
         ids.retain(|&id| !self.is_gone(id));
         ids
+    }
+
+    /// The disks of Docker and of Linux systems, which must not be deleted by hand.
+    pub fn virtual_disks(&self) -> Vec<ItemId> {
+        let mut disks: Vec<ItemId> = VIRTUAL_DISKS.iter().flat_map(|name| self.named(&Needle::new(name, true, true))).collect();
+        // Installed programs bring empty ones along.
+        disks.retain(|&id| !self.is_dir(id) && !is_system_path(&self.path(id)));
+        disks
     }
 
     /// Folders whose path ends with these names. Only the last part of the first name has to match.
@@ -427,10 +440,10 @@ impl Index {
                 }
                 some[..count].to_vec()
             };
-            // All that share the largest key are needed, because the size alone puts them in order.
-            let has_large = order.by == SortBy::Size && order.is_descending;
-            let large = if has_large { keys.par_iter().filter(|&&key| key >> 32 == 0).count() } else { 0 };
-            if large <= limit {
+            // The keys of huge files are all the same, so the first of them are only known once their sizes are compared.
+            let huge = if order.is_descending { 0 } else { u32::MAX.into() };
+            let count = if order.by == SortBy::Size { keys.par_iter().filter(|&&key| key >> 32 == huge).count() } else { 0 };
+            if count == 0 || if order.is_descending { count <= limit } else { keys.len() - count >= limit } {
                 keys = keys.par_chunks_mut(1 << 16).map(smallest).collect::<Vec<_>>().concat();
             }
         }
@@ -517,6 +530,10 @@ mod tests {
         assert_eq!(find(&index, "dupe: folder:", SortBy::Path, false, 9), [r"C:\src", r"C:\docs\src"]);
         let same = find(&index, "sizedupe:", SortBy::Size, false, usize::MAX);
         assert!(same.len() > 10 && same.len() < 300);
+        assert_eq!(find(&index, r"C:\*", SortBy::Path, false, 9), [r"C:\big one", r"C:\docs", r"C:\src"]);
+        assert_eq!(find(&index, r"C:\src\* folder:", SortBy::Path, false, 9), [r"C:\src\app"]);
+        assert_eq!(find(&index, r"C:\s*\* folder:", SortBy::Path, false, 9), [r"C:\src\app"]);
+        assert_eq!(find(&index, r"C:\src\** folder:", SortBy::Path, false, 9), [r"C:\src\app", r"C:\src\app\Über"]);
         assert!(find(&index, r"C:\**.rs", SortBy::Name, false, 99).len() > find(&index, r"C:\*\*.rs", SortBy::Name, false, 99).len());
     }
 
@@ -546,5 +563,32 @@ mod tests {
             }
         }
         assert_eq!(find(&index, r"src\b", SortBy::Path, false, 9), [r"C:\src\b new folder", r"C:\src\b new folder\in it"]);
+    }
+
+    #[test]
+    fn a_limit_keeps_the_smallest_of_many_huge_files() {
+        let mut index = Index::new(vec![Source { volume: Volume { name: "C:".to_owned(), journal: 0, next: 0 }, tree: sample_tree(&rows()) }], |_, _| false);
+        let src = index.find_folder(r"C:\src").unwrap();
+        for i in 0..64u64 {
+            index.update(9000 + i as u32, &[Link { parent: src, name: &format!("{i:02}.huge") }], (100 - i) << 32, 77, Flags::default());
+        }
+        for descending in [false, true] {
+            assert_eq!(find(&index, ".huge", SortBy::Size, descending, 1), find(&index, ".huge", SortBy::Size, descending, 99)[..1]);
+        }
+    }
+
+    #[test]
+    fn a_pattern_answers_the_same_before_and_after_it_is_sorted_in() {
+        let mut index = index();
+        let src = index.find_folder(r"C:\src").unwrap();
+        for (i, name) in ["ſx", "sx", "ababa"].into_iter().enumerate() {
+            index.update(9000 + i as u32, &[Link { parent: src, name }], 1, 77, Flags::default());
+        }
+        let ask = |index: &Index| ["s?", "endwith:aba", "endwith:ba"].map(|query| find(index, query, SortBy::Name, false, 9));
+        let before = ask(&index);
+        let settled = index.settled();
+        index.take_settled(settled).unwrap();
+        assert_eq!(ask(&index), before);
+        assert_eq!(before, [vec![r"C:\src\sx"], vec![r"C:\src\ababa"], vec![r"C:\src\ababa"]]);
     }
 }

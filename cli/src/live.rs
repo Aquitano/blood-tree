@@ -69,7 +69,7 @@ pub fn status<W: Write>(show: &mut Show<W>) -> Result<()> {
 }
 
 pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<String>, no_admin: bool) -> Result<()> {
-    if pipe::ask(&everything()).is_some() {
+    if pipe::is_running() {
         bail!("The blood-tree window keeps the index right now. Press F5 there, or quit it first");
     }
     let drives = if drives.is_empty() { index::followed_drives() } else { drives.iter().map(|d| d.trim_end_matches('\\').to_uppercase()).collect() };

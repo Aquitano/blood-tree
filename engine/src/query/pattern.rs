@@ -28,8 +28,10 @@ pub struct Wildcards {
 /// Text with rules of its own, so that it cannot use the fast search.
 #[derive(Clone, Debug)]
 pub struct Exact {
-    pub text: String,
-    pub how: How,
+    text: String,
+    how: How,
+    /// Finds the text when it has wildcards.
+    wildcards: Option<Regex>,
 }
 
 /// How text is compared, as Everything's `case:`, `diacritics:`, `ww:`, `startwith:` and `endwith:` say.
@@ -42,17 +44,45 @@ pub struct How {
     pub at_end: bool,
 }
 
-impl Exact {
-    fn is_in(&self, text: &str) -> bool {
-        let fold = |text: &str| match (self.how.case, self.how.accents) {
+impl How {
+    /// Drops the differences that do not count.
+    fn fold(self, text: &str) -> String {
+        match (self.case, self.accents) {
             (true, true) => text.to_owned(),
             (true, false) => without_accents(text).collect(),
             (false, true) => text.to_lowercase(),
             (false, false) => fold(text),
-        };
-        let (text, wanted) = (fold(text), fold(&self.text));
+        }
+    }
+}
+
+impl Exact {
+    pub fn name(text: &str, how: How) -> Exact {
+        let wildcards = has_wildcards(text).then(|| wildcards(&how.fold(text), "^", "$"));
+        Exact { text: text.to_owned(), how, wildcards }
+    }
+
+    pub fn path(text: &str, how: How, dialect: Dialect) -> Exact {
+        let start = if how.at_start { "^" } else { "" };
+        let wildcards = has_wildcards(text).then(|| path_wildcards(&how.fold(text), start, dialect));
+        Exact { text: text.to_owned(), how, wildcards }
+    }
+
+    /// Text that has to be in every match.
+    pub fn needle(&self) -> Needle {
+        Needle::new(longest_part(&fold(&self.text)), false, false)
+    }
+
+    fn is_in(&self, text: &str) -> bool {
+        let text = self.how.fold(text);
+        if let Some(wildcards) = &self.wildcards {
+            return wildcards.is_match(&text);
+        }
+        let wanted = self.how.fold(&self.text);
         let is_inside_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        text.match_indices(&wanted).any(|(at, _)| {
+        // Places can overlap, as `aba` does in `ababa`.
+        let mut places = (0..=text.len()).filter(|&at| text.as_bytes()[at..].starts_with(wanted.as_bytes()) && text.is_char_boundary(at));
+        places.any(|at| {
             let (before, after) = (&text[..at], &text[at + wanted.len()..]);
             let is_word = !self.how.word || !(is_inside_word(before.chars().next_back()) || is_inside_word(after.chars().next()));
             is_word && (!self.how.at_start || before.is_empty()) && (!self.how.at_end || after.is_empty())
@@ -74,9 +104,9 @@ impl Pattern {
     pub fn name(text: &str) -> Pattern {
         let folded = fold(text);
         let inner = folded.trim_matches('*');
-        if inner.contains(['*', '?']) {
-            let longest = folded.split(['*', '?']).max_by_key(|text| text.len()).map(|text| Needle::new(text, false, false));
-            return Pattern::Wildcards(Wildcards { regex: wildcards(&folded, "^", "$"), needle: longest });
+        if has_wildcards(inner) {
+            let needle = Some(Needle::new(longest_part(&folded), false, false));
+            return Pattern::Wildcards(Wildcards { regex: wildcards(&folded, "^", "$"), needle });
         }
         let (open_start, open_end) = (folded.starts_with('*'), folded.ends_with('*'));
         Pattern::Text(Needle::new(inner, !open_start && open_end, open_start && !open_end))
@@ -85,29 +115,48 @@ impl Pattern {
     /// Paths match anywhere, but a wildcard pattern without a final `*` has to reach the end. As in
     /// Everything, `*` stays within one folder of the live index and `**` does not.
     pub fn path(text: &str, dialect: Dialect) -> Pattern {
-        let wildcards = |pattern: &str, end: &str| match dialect {
-            Dialect::Scan => wildcards(pattern, "", end),
-            Dialect::Live => {
-                let body = wildcard_body(pattern).replace(".*.*", "\0").replace(".*", r"[^\\]*").replace('\0', ".*");
-                build_regex(&format!("{body}{end}")).expect("escaped text is a valid expression")
-            }
-        };
         let folded = fold(text);
         let inner = folded.trim_matches('*');
-        if inner == folded.trim_start_matches('*') && (inner != folded || inner.contains(['*', '?'])) {
-            // The end of the path is the end of the name, unless the text there has a folder in it.
-            let end = inner.rsplit(['*', '?', MAIN_SEPARATOR]).next().filter(|_| !inner.ends_with(MAIN_SEPARATOR));
-            return Pattern::Wildcards(Wildcards { regex: wildcards(inner, r"[/\\]?$"), needle: end.map(|text| Needle::new(text, false, true)) });
+        let has_open_end = folded.ends_with(if dialect == Dialect::Live { "**" } else { "*" });
+        if !has_wildcards(inner) && (inner == folded || inner.is_empty() || has_open_end) {
+            return Pattern::Text(Needle::new(inner, false, false));
         }
-        if inner.contains(['*', '?']) {
-            return Pattern::Wildcards(Wildcards { regex: wildcards(inner, ""), needle: None });
+        // The end of the path is the end of the name, unless the text there has a folder in it.
+        let end = inner.rsplit(['*', '?', MAIN_SEPARATOR]).next().filter(|_| !has_open_end && !inner.ends_with(MAIN_SEPARATOR));
+        let needle = end.map(|text| Needle::new(text, false, !folded.ends_with('*')));
+        Pattern::Wildcards(Wildcards { regex: path_wildcards(&folded, "", dialect), needle })
+    }
+}
+
+fn has_wildcards(text: &str) -> bool {
+    text.contains(['*', '?'])
+}
+
+/// The longest text between wildcards.
+fn longest_part(text: &str) -> &str {
+    text.split(['*', '?']).max_by_key(|part| part.len()).unwrap_or_default()
+}
+
+fn path_wildcards(pattern: &str, start: &str, dialect: Dialect) -> Regex {
+    // A search does not need to know what comes before or after.
+    let pattern = if start.is_empty() { pattern.trim_start_matches('*') } else { pattern };
+    match dialect {
+        Dialect::Scan if pattern.ends_with('*') => wildcards(pattern.trim_end_matches('*'), start, ""),
+        Dialect::Scan => wildcards(pattern, start, r"[/\\]?$"),
+        Dialect::Live => {
+            let body = wildcard_body(pattern).replace(".*.*", "\0").replace(".*", r"[^\\]*").replace('\0', ".*");
+            folded_regex(&format!("{start}{body}$"))
         }
-        Pattern::Text(Needle::new(inner, false, false))
     }
 }
 
 fn wildcards(pattern: &str, start: &str, end: &str) -> Regex {
-    build_regex(&format!("{start}{}{end}", wildcard_body(pattern))).expect("escaped text is a valid expression")
+    folded_regex(&format!("{start}{}{end}", wildcard_body(pattern)))
+}
+
+/// For text that is folded like the pattern. Ignoring case here too would make `s` match `ſ`, which folding keeps.
+fn folded_regex(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern).dot_matches_new_line(true).build().expect("escaped text is a valid expression")
 }
 
 fn wildcard_body(pattern: &str) -> String {

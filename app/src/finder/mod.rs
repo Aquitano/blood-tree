@@ -73,21 +73,12 @@ struct Answer {
     took: Duration,
     numbering: u64,
     is_new: bool,
-    /// Nothing when the selected items were renumbered on the way.
-    selection: Option<Found>,
-}
-
-/// What became of the items that were selected when a search began.
-struct Found {
-    gone: HashSet<ItemId>,
-    /// The current item and its row.
-    cursor: Option<(ItemId, usize)>,
 }
 
 enum Message {
-    Loaded(Result<Arc<Live>, String>),
+    Loaded(Result<(), String>),
     Progress(Progress),
-    Built(Result<Arc<Live>, HelperError>),
+    Built(Result<(), HelperError>),
     Changed,
     Outdated,
     Renumbered { from: u64, to: u64, new_ids: Vec<ItemId> },
@@ -252,20 +243,13 @@ impl Finder {
             }
         };
         self.stop = Arc::new(AtomicBool::new(false));
-        let (stop, asked, current, asked_numbering) = (self.stop.clone(), self.selection.sorted(), self.selection.current(), self.numbering);
+        let stop = self.stop.clone();
         self.searcher.request((), move |()| {
             let index = live.read();
             let started = Instant::now();
             let found = index.search(&query, order, MOST_LISTED, &stop);
             let took = started.elapsed();
-            let selection = (!is_new && asked_numbering == index.numbering).then(|| {
-                let mut gone: HashSet<ItemId> = asked.into_iter().collect();
-                if !gone.is_empty() {
-                    found.ids.iter().for_each(|id| _ = gone.remove(id));
-                }
-                Found { gone, cursor: current.and_then(|id| Some((id, found.ids.iter().position(|&at| at == id)?))) }
-            });
-            Answer { ids: found.ids, total: found.total, took, numbering: index.numbering, is_new, selection }
+            Answer { ids: found.ids, total: found.total, took, numbering: index.numbering, is_new }
         });
     }
 
@@ -277,18 +261,19 @@ impl Finder {
             self.selection.clear();
             self.table.reset_selection();
             self.is_new = true;
-        } else if let Some(Found { gone, cursor }) = answer.selection {
-            // Nothing may stay selected out of sight.
-            self.selection.renumber(|id| (!gone.contains(&id)).then_some(id));
-            self.place_cursor(cursor);
         } else {
-            self.is_stale = true;
+            self.keep_listed_selected();
         }
     }
 
-    fn place_cursor(&mut self, cursor: Option<(ItemId, usize)>) {
-        match cursor.filter(|&(id, _)| self.selection.current() == Some(id)) {
-            Some((_, row)) => {
+    /// Nothing may stay selected out of sight.
+    fn keep_listed_selected(&mut self) {
+        if !self.selection.is_empty() {
+            let listed: HashSet<ItemId> = self.ids.iter().copied().collect();
+            self.selection.renumber(|id| listed.contains(&id).then_some(id));
+        }
+        match self.selection.current().and_then(|id| self.ids.iter().position(|&at| at == id)) {
+            Some(row) => {
                 let key = row.to_string();
                 if self.table.cursor() != Some(&key) {
                     self.table.select(key);
@@ -303,10 +288,15 @@ impl Finder {
             return;
         }
         let now = |id: ItemId| new_ids.get(id as usize).copied().filter(|&id| id != ItemId::MAX);
-        // Rows of items that are gone stay until the next search, which is due anyway.
-        self.ids.iter_mut().for_each(|id| *id = now(*id).unwrap_or(ItemId::MAX));
+        let count = self.ids.len();
+        self.ids = self.ids.iter().filter_map(|&id| now(id)).collect();
         self.selection.renumber(now);
         self.numbering = to;
+        if self.ids.len() < count {
+            self.total -= count - self.ids.len();
+            self.drawn.borrow_mut().clear();
+            self.keep_listed_selected();
+        }
     }
 
     /// Takes in what the threads have to say. Returns whether anything visible changed.
@@ -320,7 +310,9 @@ impl Finder {
                         building.progress = progress;
                     }
                 }
-                Message::Loaded(Ok(live)) => self.take_on(&live, order),
+                Message::Loaded(Ok(())) => self.take_on(order),
+                // The drives were read again in the meantime.
+                Message::Loaded(Err(_)) if self.live().is_some() => {}
                 Message::Loaded(Err(error)) => {
                     self.status = Status::Missing;
                     // Without an index there is nothing to wait with in the tray.
@@ -332,9 +324,9 @@ impl Finder {
                         setup.error = Some(format!("The saved index cannot be used. {error}"));
                     }
                 }
-                Message::Built(Ok(live)) => {
+                Message::Built(Ok(())) => {
                     (self.building, self.setup) = (None, None);
-                    self.take_on(&live, order);
+                    self.take_on(order);
                 }
                 Message::Built(Err(error)) => {
                     self.building = None;
@@ -364,7 +356,8 @@ impl Finder {
         changed
     }
 
-    fn take_on(&mut self, live: &Live, order: Order) {
+    fn take_on(&mut self, order: Order) {
+        let Some(live) = self.live() else { return };
         let is_first = std::mem::replace(&mut self.status, Status::Ready) != Status::Ready;
         live.set_watched(self.shared.is_shown.load(Ordering::Relaxed));
         self.clear_list();
@@ -395,7 +388,7 @@ impl Finder {
             return Some(row.clone());
         }
         const MOST_DRAWN: usize = 4096;
-        let row = self.with_index(|index| read(index, *self.ids.get(at)?))?;
+        let row = self.with_index(|index| Some(read(index, *self.ids.get(at)?)))?;
         let mut drawn = self.drawn.borrow_mut();
         if drawn.len() >= MOST_DRAWN {
             drawn.clear();
@@ -427,7 +420,7 @@ impl Finder {
     /// The path and size of the one selected item.
     pub fn described(&self) -> Option<(String, Row)> {
         let id = self.selection.only()?;
-        self.with_index(|index| Some((index.path(id), read(index, id)?)))
+        self.with_index(|index| Some((index.path(id), read(index, id))))
     }
 
     /// Takes a click or an arrow key that landed on a row.
@@ -461,28 +454,30 @@ impl Finder {
         }
     }
 
-    /// Everything selected that is not inside something else that is selected.
-    fn removal(&self) -> Option<Removal> {
+    /// Everything selected that is not inside something else that is selected, or why it has to stay.
+    fn removal(&self) -> Result<Removal, &'static str> {
         let selected = self.selected();
-        self.with_index(|index| {
+        let removal = self.with_index(|index| {
+            let is_going = |id: ItemId| self.selection.contains(id) || index.ancestors(id).any(|up| self.selection.contains(up));
+            if index.virtual_disks().into_iter().any(is_going) {
+                return Some(Err("This holds the disk of Docker or a Linux system, which must not be deleted by hand."));
+            }
             let is_inner = |id: ItemId| index.ancestors(id).any(|up| self.selection.contains(up));
             // A drive has no folder above it, and does not fit in the recycle bin.
             let ids: Vec<ItemId> = selected.into_iter().filter(|&id| index.parent(id).is_some() && !is_inner(id)).collect();
-            (!ids.is_empty()).then(|| Removal {
+            (!ids.is_empty()).then(|| Ok(Removal {
                 bytes: ids.iter().map(|&id| index.info(id).size).sum(),
                 folders: ids.iter().filter(|&&id| index.is_dir(id)).count(),
                 paths: ids.into_iter().map(|id| PathBuf::from(index.path(id))).collect(),
-            })
-        })
+            }))
+        });
+        removal.unwrap_or(Err("Nothing here can be deleted. A drive has to stay."))
     }
 }
 
-fn read(index: &Index, id: ItemId) -> Option<Row> {
-    if id == ItemId::MAX {
-        return None;
-    }
+fn read(index: &Index, id: ItemId) -> Row {
     let info = index.info(id);
-    Some(Row { name: index.name(id).to_owned(), folder: index.folder(id), size: info.size, modified: info.modified, flags: info.flags })
+    Row { name: index.name(id).to_owned(), folder: index.folder(id), size: info.size, modified: info.modified, flags: info.flags }
 }
 
 pub fn column(by: SortBy) -> &'static str {
@@ -587,9 +582,12 @@ impl State {
     }
 
     pub fn ask_to_remove_found(&mut self) {
-        self.finder.confirming = self.finder.removal();
-        if self.finder.confirming.is_some() {
-            self.focus = Some(REMOVE_BUTTON);
+        if self.finder.selection.is_empty() {
+            return;
+        }
+        match self.finder.removal() {
+            Ok(removal) => (self.finder.confirming, self.focus) = (Some(removal), Some(REMOVE_BUTTON)),
+            Err(reason) => self.error = Some(reason.to_owned()),
         }
     }
 
@@ -683,6 +681,45 @@ mod tests {
         fs::remove_file(folder.join("c.txt")).unwrap();
         wait(&mut state, "the file is gone from the list", |s| s.finder.total == 4);
         assert!(state.finder.selection.is_empty() && state.finder.table.cursor().is_none());
+        live.stop();
+    }
+
+    #[test]
+    fn what_is_gone_or_out_of_the_list_cannot_be_picked_and_disks_have_to_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = PathBuf::from(root.display().to_string().trim_start_matches(r"\\?\"));
+        fs::create_dir_all(root.join("distro")).unwrap();
+        for name in ["a.txt", "b.txt", "distro/EXT4.vhdx"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let (mut state, live) = listing(&root);
+        state.search_everything();
+        wait(&mut state, "everything is found", |s| s.finder.total == 5);
+        let pick = |state: &mut State, name: &str| {
+            let at = (0..state.finder.ids.len()).find(|&at| state.finder.row(at).is_some_and(|row| row.name == name)).unwrap();
+            state.finder.press_row(&at.to_string(), Mods::NONE);
+        };
+        for name in ["EXT4.vhdx", "distro"] {
+            pick(&mut state, name);
+            state.ask_to_remove();
+            assert!(state.finder.confirming.is_none() && state.error.take().is_some(), "{name}");
+        }
+        pick(&mut state, "a.txt");
+        state.ask_to_remove();
+        assert_eq!(state.finder.confirming.take().unwrap().paths, [root.join("a.txt")]);
+
+        // As when the index is written while a file goes.
+        let gone = state.finder.ids[0];
+        let (from, new_ids) = (state.finder.numbering, (0..=state.finder.ids.iter().copied().max().unwrap()).map(|id| if id == gone { ItemId::MAX } else { id }).collect::<Vec<_>>());
+        state.finder.renumber(from, from, &new_ids);
+        state.finder.select_all();
+        assert_eq!((state.finder.total, state.finder.selected_paths().len()), (4, 4));
+
+        // An answer that no longer lists what was picked while it was on its way.
+        let kept = state.finder.ids[1];
+        state.finder.land(Answer { ids: vec![kept], total: 1, took: Duration::ZERO, numbering: from, is_new: false });
+        assert_eq!(state.finder.selection.sorted(), [kept]);
         live.stop();
     }
 }
