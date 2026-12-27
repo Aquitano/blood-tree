@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use rayon::prelude::*;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::names::{NameId, Reader, folded};
 use super::folders::Place;
-use super::{Index, Info, ItemId, NO_SLOT, Slot, VOLUME_SHIFT};
+use super::{Index, Info, ItemId, Slot, VOLUME_SHIFT};
 use crate::cleanup::{VIRTUAL_DISKS, is_system_path};
 use crate::kind::extension;
 use crate::names::{Needle, fold};
@@ -95,8 +95,9 @@ enum Leaf<'q> {
     Own(&'q Test),
     /// In one of these folders.
     In(SlotSet),
-    /// In one of the folders `inside`, or its own name ends the path.
-    Path { inside: SlotSet, end: Pattern, above: Option<SlotSet> },
+    /// In one of the folders `inside`, or its own name ends the path below one of the folders after it. The name of
+    /// a volume can hold the whole path.
+    Path { inside: SlotSet, end: Option<(Pattern, Option<SlotSet>)>, volumes: Vec<ItemId> },
     /// Needs the path written out. The paths of all folders are there when many items have to be looked at.
     PathText(&'q Pattern, Option<Vec<String>>),
     /// With the length of every folder's path.
@@ -190,8 +191,9 @@ impl Index {
         let on_item = |leaf: &Leaf| match leaf {
             Leaf::Own(test) => test.on_name(name, folded).or_else(|| test.on_info(size, modified, flags, &query.zone)).unwrap_or(false),
             Leaf::In(inside) => inside.has(parent),
-            Leaf::Path { inside, end, above } => {
-                inside.has(parent) || (end.matches(name, folded) && above.as_ref().is_none_or(|above| above.has(parent)))
+            Leaf::Path { inside, end, volumes } => {
+                let is_end = |(end, above): &(Pattern, Option<SlotSet>)| end.matches(name, folded) && above.as_ref().is_none_or(|above| above.has(parent));
+                inside.has(parent) || volumes.contains(&id) || end.as_ref().is_some_and(is_end)
             }
             Leaf::PathText(pattern, folders) => {
                 let folder = folders.as_ref().and_then(|folders| Some(&folders[self.folders().place(self.parent(id)?)? as usize]));
@@ -217,7 +219,7 @@ impl Index {
             Test::Depth(bounds) => Leaf::Depth(bounds, self.pass_down(0, |_| 1, |above, own| above + own)),
             Test::Parent(path) => Leaf::Parent(self.find_folder(path)),
             Test::DirectlyIn(needle) => {
-                let names: Vec<&str> = str::from_utf8(needle.bytes()).unwrap_or_default().trim_end_matches('\\').split('\\').collect();
+                let names: Vec<&str> = str::from_utf8(needle.bytes()).unwrap_or_default().trim_end_matches(MAIN_SEPARATOR).split(MAIN_SEPARATOR).collect();
                 Leaf::In(self.only(&self.folders_at(&names)))
             }
             Test::Content(content) => Leaf::Content(content),
@@ -288,17 +290,26 @@ impl Index {
 
     /// Every folder's path with a separator at the end.
     fn folder_paths(&self) -> Vec<String> {
-        self.pass_down(String::new(), |name| format!("{name}\\"), |above, name| [above, name.as_str()].concat())
+        self.pass_down(String::new(), |name| format!("{name}{MAIN_SEPARATOR}"), |above, name| [above, name.as_str()].concat())
     }
 
-    fn slot_of_child(&self, parent: Option<Slot>, name: &str) -> Option<Slot> {
+    fn slot_of_child(&self, parent: Slot, name: &str) -> Option<Slot> {
         let wanted = fold(name);
-        let is_child = |id: &ItemId| self.parent_slot(*id) == parent.unwrap_or(NO_SLOT) && self.is_dir(*id);
+        let is_child = |id: &ItemId| self.parent_slot(*id) == parent && self.is_dir(*id);
         self.named(&Needle::new(&wanted, true, true)).into_iter().find(is_child).and_then(|id| self.folders().slot(id))
     }
 
     pub fn find_folder(&self, path: &str) -> Option<Slot> {
-        path.split('\\').filter(|part| !part.is_empty()).try_fold(None, |parent, name| self.slot_of_child(parent, name).map(Some)).flatten()
+        let path = fold(path);
+        // One volume can be inside another, and then the inner one holds the folder.
+        let roots = self.roots().filter_map(|id| Some((id, path.strip_prefix(&fold(self.name(id)))?)));
+        let (root, rest) = roots.filter(|(_, rest)| rest.is_empty() || rest.starts_with(MAIN_SEPARATOR)).min_by_key(|(_, rest)| rest.len())?;
+        rest.split(MAIN_SEPARATOR).filter(|part| !part.is_empty()).try_fold(self.folders().slot(root)?, |parent, name| self.slot_of_child(parent, name))
+    }
+
+    /// The first item of every volume.
+    fn roots(&self) -> impl Iterator<Item = ItemId> {
+        self.volumes.iter().zip(0..).filter_map(|(volume, at): (_, u32)| self.item_at(at << VOLUME_SHIFT | volume.root_number()))
     }
 
     /// Items whose name holds the needle.
@@ -320,39 +331,46 @@ impl Index {
 
     /// Folders whose path ends with these names. Only the last part of the first name has to match.
     fn folders_at(&self, names: &[&str]) -> Vec<ItemId> {
-        let Some((last, above)) = names.split_last() else { return Vec::new() };
-        let mut found = if last.is_empty() { self.par_ids().filter(|&id| !self.is_gone(id)).collect() } else { self.named(&Needle::new(last, !above.is_empty(), true)) };
+        let (last, above) = match names {
+            // Every path ends with nothing.
+            [""] => return self.par_ids().filter(|&id| !self.is_gone(id) && self.is_dir(id)).collect(),
+            [] | [.., ""] => return Vec::new(),
+            [above @ .., last] => (last, above),
+        };
+        let mut found = self.named(&Needle::new(last, !above.is_empty(), true));
+        found.extend(self.roots().filter(|&id| self.name(id).contains(MAIN_SEPARATOR)));
         found.retain(|&id| {
-            let mut folder = Some(id);
-            self.is_dir(id)
-                && above.iter().enumerate().rev().all(|(at, name)| {
-                    folder = folder.and_then(|id| self.parent(id));
-                    folder.is_some_and(|id| if at == 0 { fold(self.name(id)).ends_with(name) } else { fold(self.name(id)) == *name })
-                })
+            // The name of a volume can be a path itself.
+            let mut parts = std::iter::once(id).chain(self.ancestors(id)).flat_map(|id| self.name(id).rsplit(MAIN_SEPARATOR));
+            let is_part = |(at, name): (usize, &&str)| parts.next().is_some_and(|part| if at == 0 { fold(part).ends_with(name) } else { fold(part) == *name });
+            self.is_dir(id) && names.iter().enumerate().rev().all(is_part)
         });
+        found.sort_unstable();
+        found.dedup();
         found
     }
 
     /// A path term without the need to write out a single path.
     fn path_leaf<'q>(&self, text: &str) -> Leaf<'q> {
-        let names: Vec<&str> = text.split('\\').collect();
+        let names: Vec<&str> = text.split(MAIN_SEPARATOR).collect();
         let (last, above) = names.split_last().expect("splitting always gives a part");
+        let volumes: Vec<ItemId> = self.roots().filter(|&id| self.name(id).contains(MAIN_SEPARATOR) && fold(self.name(id)).contains(text)).collect();
         if last.is_empty() {
-            return Leaf::In(self.inside(&self.folders_at(above)));
+            let inside = self.inside(&[self.folders_at(above), volumes.clone()].concat());
+            return Leaf::Path { inside, end: None, volumes };
         }
         let needle = Needle::new(last, !above.is_empty(), false);
         let above = (!above.is_empty()).then(|| self.only(&self.folders_at(above)));
         let mut ends = self.named(&needle);
         ends.retain(|&id| self.is_dir(id) && above.as_ref().is_none_or(|above| above.has(self.parent_slot(id))));
-        Leaf::Path { inside: self.inside(&ends), end: Pattern::Text(needle), above }
+        ends.extend(&volumes);
+        Leaf::Path { inside: self.inside(&ends), end: Some((Pattern::Text(needle), above)), volumes }
     }
 
     /// The folders whose path, written with a separator at the end, holds the text.
     fn folders_with(&self, text: &str) -> SlotSet {
-        match self.path_leaf(text) {
-            Leaf::In(inside) | Leaf::Path { inside, .. } => inside,
-            _ => unreachable!("a path term becomes one of these"),
-        }
+        let Leaf::Path { inside, .. } = self.path_leaf(text) else { unreachable!("that is what a path term becomes") };
+        inside
     }
 
     fn only(&self, folders: &[ItemId]) -> SlotSet {
@@ -590,5 +608,61 @@ mod tests {
         index.take_settled(settled).unwrap();
         assert_eq!(ask(&index), before);
         assert_eq!(before, [vec![r"C:\src\sx"], vec![r"C:\src\ababa"], vec![r"C:\src\ababa"], vec!["C:\\src\\ΟΣ"], vec!["C:\\src\\ΟΣ"]]);
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::fs;
+    use std::path::MAIN_SEPARATOR_STR;
+
+    use super::super::{Request, Source, Volume};
+    use crate::index::{Excluded, Health, Index, Order};
+    use crate::scan::{Tree, display_path};
+
+    #[test]
+    fn a_folder_inside_another_one_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("inner")).unwrap();
+        fs::write(dir.path().join("inner").join("a.txt"), b"a").unwrap();
+        let root = display_path(&dir.path().canonicalize().unwrap()).display().to_string();
+        let index = crate::index::build::scan(&[root.clone(), format!("{root}{MAIN_SEPARATOR_STR}inner")], &Excluded::default(), |_| true).unwrap();
+        let request = Request { query: "a.txt".to_owned(), order: Order::default(), limit: 9 };
+        assert_eq!(index.answer(&request, &[Health::Saved; 2]).unwrap().total, 1);
+    }
+
+    /// Off Windows a volume can be named like a folder, or not at all.
+    #[test]
+    fn a_volume_is_found_by_its_whole_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Docs").join("new")).unwrap();
+        fs::write(dir.path().join("Docs").join("new").join("a.txt"), b"a").unwrap();
+        fs::write(dir.path().join("Docs").join("b.txt"), b"b").unwrap();
+        let root = display_path(&dir.path().canonicalize().unwrap());
+        let last = root.file_name().unwrap().to_str().unwrap();
+        for name in [root.to_str().unwrap(), ""] {
+            let volume = Volume { name: name.to_owned(), journal: 0, next: 0 };
+            let index = Index::new(vec![Source { volume, tree: Tree::scan(&root, |_| true).unwrap() }], |_, _| false);
+            let file = dir.path().with_extension("index");
+            index.save_as(&Excluded::default(), &file).unwrap();
+            let (index, _) = Index::load(fs::File::open(&file).unwrap()).unwrap();
+            fs::remove_file(&file).unwrap();
+            let found = |query: &str| {
+                let request = Request { query: query.replace('|', MAIN_SEPARATOR_STR), order: Order::default(), limit: 100 };
+                let rows = index.answer(&request, &[Health::Saved]).unwrap().rows;
+                let mut paths: Vec<String> = rows.iter().map(|row| row.path.strip_prefix(name).unwrap().replace(MAIN_SEPARATOR_STR, "|")).collect();
+                paths.sort();
+                paths
+            };
+            assert_eq!(found(""), ["|", "|Docs", "|Docs|b.txt", "|Docs|new", "|Docs|new|a.txt"]);
+            assert_eq!(found("docs|new|"), ["|Docs|new|a.txt"]);
+            assert_eq!(found("in:docs"), ["|Docs|b.txt", "|Docs|new", "|Docs|new|a.txt"]);
+            assert_eq!(found("docs|*.txt"), ["|Docs|b.txt"]);
+            assert_eq!(found(&format!("parent:{name}|docs")), ["|Docs|b.txt", "|Docs|new"]);
+            assert_eq!(found(&format!("parent:{name}|")), ["|Docs"]);
+            if !name.is_empty() {
+                assert_eq!(found(&format!("{last}|docs|n")), ["|Docs|new", "|Docs|new|a.txt"]);
+            }
+        }
     }
 }

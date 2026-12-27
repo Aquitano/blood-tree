@@ -1,8 +1,8 @@
 //! Loads the index, follows the drives, and saves it.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError};
@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use super::change::Link;
 use super::journal::{Change, Journal, Lost, Seen};
 use super::watched::Watched;
-use super::{Excluded, FileError, Index, ItemId, Slot, VOLUME_SHIFT, Volume};
+use super::{Excluded, FileError, Health, Index, ItemId, Slot, VOLUME_SHIFT, Volume};
 use crate::scan::{Flags, Method, ROOT, ScanOptions, Tree};
 
 /// How long changes are collected before the changed files are looked at. Many files that come do not live longer.
@@ -28,17 +28,6 @@ const FILES_PER_LOCK: usize = 256;
 const JOURNAL_BYTES_PER_SAVE: u64 = 8 << 20;
 /// The part of a file's number in the journal that is not its sequence.
 const FILE_NUMBER: u64 = (1 << 48) - 1;
-
-/// How a drive is doing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Health {
-    Live,
-    /// Unplugged or locked. What was on it stays listed.
-    Away,
-    /// Too much changed while nobody watched, so only a new scan can tell what is on it.
-    Outdated,
-}
 
 /// What [`Live::follow`] tells.
 pub enum Event {
@@ -418,14 +407,7 @@ impl Live {
             drop(index);
             on_event(self.settle());
         };
-        if let Some(folder) = self.file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let new = self.file.with_extension("new");
-        let out = BufWriter::with_capacity(1 << 20, File::create(&new)?);
-        index.save(&self.excluded, out)?;
-        drop(index);
-        fs::rename(new, &self.file)
+        index.save_as(&self.excluded, &self.file)
     }
 }
 

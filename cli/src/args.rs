@@ -75,7 +75,6 @@ impl From<By> for MatchBy {
     }
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy, ValueEnum)]
 pub enum SortKey {
     Name,
@@ -85,7 +84,6 @@ pub enum SortKey {
     Extension,
 }
 
-#[cfg(windows)]
 impl From<SortKey> for blood_tree_engine::index::SortBy {
     fn from(key: SortKey) -> Self {
         match key {
@@ -127,13 +125,13 @@ Words: kind:video  ext:mp4,mkv  in:downloads  larger:1g  smaller:10k  older:1y  
 Spaces mean \"and\". Put the search in quotes so the shell leaves it alone.")]
     Find { query: String, path: Option<PathBuf> },
     /// Search all indexed drives
-    #[cfg(windows)]
     #[command(after_help = "\
 Terms: everything that find knows, and Everything's own:
   ext:rs;toml  size:1mb..10mb  size:huge  dm:lastweek  dm:2026-12  path:src  case:Readme  ww:cat
   parent:C:\\data  child:Cargo.toml  childcount:>1000  dupe:  sizedupe:  content:needle  <a | b> !c
 
-The first bt index asks for administrator rights once. After that nothing here needs them.")]
+The first bt index asks for administrator rights once on Windows. After that nothing here needs them.
+On Linux and macOS a search finds what was there at the last bt index.")]
     Search {
         query: String,
         #[arg(long, value_enum, default_value_t = SortKey::Name)]
@@ -143,15 +141,14 @@ The first bt index asks for administrator rights once. After that nothing here n
         descending: bool,
     },
     /// Build the live search index or show its status
-    #[cfg(windows)]
     Index {
-        /// Drives such as C: [default: all built-in drives except FAT32 ones]
+        /// Drives such as C: on Windows, or folders such as /home elsewhere [default: all built-in drives except FAT32 ones]
         drives: Vec<String>,
-        /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out]
+        /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out on Windows, nothing elsewhere]
         #[arg(long, value_name = "FOLDER")]
         without: Vec<String>,
         /// Read folders one by one. This takes a minute or more instead of seconds and needs no administrator rights
-        #[arg(long)]
+        #[arg(long, hide = cfg!(not(windows)))]
         no_admin: bool,
         /// Only show how the index is doing
         #[arg(long, conflicts_with_all = ["drives", "without", "no_admin"])]

@@ -1,6 +1,6 @@
 //! Text to find in names and paths: plain, with rules of its own, with wildcards, or as a regular expression.
 
-use std::path::MAIN_SEPARATOR;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 
 use regex::{Regex, RegexBuilder};
 
@@ -144,7 +144,7 @@ fn path_wildcards(pattern: &str, start: &str, dialect: Dialect) -> Regex {
         Dialect::Scan if pattern.ends_with('*') => wildcards(pattern.trim_end_matches('*'), start, ""),
         Dialect::Scan => wildcards(pattern, start, r"[/\\]?$"),
         Dialect::Live => {
-            let body = wildcard_body(pattern).replace(".*.*", "\0").replace(".*", r"[^\\]*").replace('\0', ".*");
+            let body = wildcard_body(pattern).replace(".*.*", "\0").replace(".*", &format!("[^{}]*", regex::escape(MAIN_SEPARATOR_STR))).replace('\0', ".*");
             folded_regex(&format!("{start}{body}$"))
         }
     }

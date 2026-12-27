@@ -16,8 +16,8 @@
 
 `blood-tree` scans a folder or drive and shows which files and folders use the
 space. The window gives you a list and a treemap. `bt` gives the same scan to a
-terminal, script or agent. On Windows, live search can index every built-in
-drive and follow file changes.
+terminal, script or agent. Live search finds any file on your drives by name. On
+Windows it follows file changes, and on Linux and macOS it is part of `bt`.
 
 <p align="center">
   <img src="assets/readme-screenshot.png" alt="blood-tree showing a folder list beside a treemap" width="100%">

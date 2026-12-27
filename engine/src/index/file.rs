@@ -1,7 +1,9 @@
 //! Keeps the index in a file between two starts.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -81,6 +83,21 @@ impl Index {
             write_column(&mut out, &slots.items)?;
         }
         out.flush()
+    }
+
+    /// Writes a settled index to `file`, which is replaced as a whole.
+    pub fn save_as(&self, excluded: &Excluded, file: &Path) -> io::Result<()> {
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let new = file.with_extension("new");
+        let mut options = File::options();
+        options.create(true).truncate(true).write(true);
+        // Others need not learn the names of someone's files.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        self.save(excluded, BufWriter::with_capacity(1 << 20, options.open(&new)?))?;
+        fs::rename(new, file)
     }
 
     /// Reads what [`Index::save`] wrote, and what was left out of it.

@@ -29,6 +29,14 @@ pub fn volumes() -> Vec<Volume> {
     platform::volumes()
 }
 
+/// The same, but with every part of a disk that is mounted on its own, such as `/home` on btrfs.
+pub(crate) fn mounted_parts() -> Vec<Volume> {
+    #[cfg(target_os = "linux")]
+    return platform::mounted_parts();
+    #[cfg(not(target_os = "linux"))]
+    volumes()
+}
+
 /// Whether the disk behind `path` has to move a head between two places. Only Windows is asked.
 pub(crate) fn has_seek_penalty(path: &Path) -> bool {
     #[cfg(windows)]
@@ -200,6 +208,8 @@ mod platform {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct Mount {
         device: String,
+        /// The folder of the file system that is mounted.
+        part: PathBuf,
         pub(super) root: PathBuf,
         file_system: String,
         pub(super) kind: VolumeKind,
@@ -212,18 +222,36 @@ mod platform {
 
     /// One entry per device, at the mount point with the shortest path.
     pub(super) fn parse_mounts(table: &[u8]) -> Vec<Mount> {
-        let mut mounts: Vec<Mount> = table.split(|&b| b == b'\n').filter_map(parse_mount).collect();
-        mounts.sort_by_key(|mount| mount.root.as_os_str().len());
+        let mut mounts = parse_parts(table);
         let mut seen = std::collections::HashSet::new();
         mounts.retain(|mount| seen.insert(mount.device.clone()));
         mounts
+    }
+
+    pub fn mounted_parts() -> Vec<Volume> {
+        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        measure_all(parse_parts(&table), measure, |mount| describe(mount, 0, 0))
+    }
+
+    /// Every mount that shows something no shorter path does.
+    pub(super) fn parse_parts(table: &[u8]) -> Vec<Mount> {
+        let mut mounts: Vec<Mount> = table.split(|&b| b == b'\n').filter_map(parse_mount).collect();
+        mounts.sort_by_key(|mount| mount.root.as_os_str().len());
+        let mut kept: Vec<Mount> = Vec::new();
+        for mount in mounts {
+            if !kept.iter().any(|other| other.device == mount.device && mount.part.starts_with(&other.part)) {
+                kept.push(mount);
+            }
+        }
+        kept
     }
 
     /// `ID PARENT MAJOR:MINOR ROOT MOUNT_POINT OPTIONS... - TYPE SOURCE SUPER_OPTIONS`, see proc(5).
     fn parse_mount(line: &[u8]) -> Option<Mount> {
         let mut fields = line.split(|&b| b == b' ');
         let device = String::from_utf8_lossy(fields.nth(2)?).into_owned();
-        let root = PathBuf::from(OsString::from_vec(unescape(fields.nth(1)?)));
+        let part = PathBuf::from(OsString::from_vec(unescape(fields.next()?)));
+        let root = PathBuf::from(OsString::from_vec(unescape(fields.next()?)));
         let mut fields = fields.skip_while(|field| *field != b"-").skip(1);
         let file_system = String::from_utf8_lossy(fields.next()?).into_owned();
         let source = fields.next()?;
@@ -237,7 +265,7 @@ mod platform {
             _ if root == Path::new("/") => VolumeKind::Other,
             _ => return None,
         };
-        Some(Mount { device, root, file_system, kind })
+        Some(Mount { device, part, root, file_system, kind })
     }
 
     /// Spaces, tabs, newlines and backslashes appear as three octal digits.
@@ -388,5 +416,12 @@ mod tests {
         assert_eq!(roots.len(), 2, "{roots:?}");
         assert_eq!(roots[0].0, PathBuf::from("/"));
         assert_eq!(roots[1], (PathBuf::from("/mnt/my share"), VolumeKind::Network));
+
+        let btrfs = br"22 1 0:30 /root / rw shared:1 - btrfs /dev/sda3 rw
+23 22 0:30 /home /home rw - btrfs /dev/sda3 rw
+24 22 0:30 /home/me /srv/me rw - btrfs /dev/sda3 rw";
+        let parts: Vec<_> = platform::parse_parts(btrfs).into_iter().map(|m| m.root).collect();
+        assert_eq!(parts, [PathBuf::from("/"), PathBuf::from("/home")]);
+        assert_eq!(platform::parse_mounts(btrfs).len(), 1);
     }
 }

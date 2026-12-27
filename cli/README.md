@@ -111,18 +111,23 @@ path when the expression contains a separator, written as `\\`. WizTree uses
 the path for any backslash, so `/^a.*\.pl$` finds nothing there and works in
 `bt`.
 
-## Live search on Windows
+## Live search
 
 Build the live index once with `bt index`.
 
 The default build uses all built-in drives except FAT32 ones. Name drives to use
-only those, such as `bt index C: G:`. `--no-admin` reads folders one by one without asking for administrator
-rights. It takes a minute or more instead of seconds. `bt index --status` shows
-the state of the index.
+only those, such as `bt index C: G:`, or folders such as `/home` on Linux and
+macOS. `bt index --status` shows the state of the index.
 
-`bt search` asks a running blood-tree window first. Without a running window, it
-reads the saved index and catches it up once. If no saved index exists, run
-`bt index`.
+On Windows, `--no-admin` reads folders one by one without asking for
+administrator rights. It takes a minute or more instead of seconds.
+
+On Windows, `bt search` asks a running blood-tree window first. Without a running
+window, it reads the saved index and catches it up once. If no saved index
+exists, run `bt index`.
+
+On Linux and macOS nothing follows the disk yet. `bt search` answers from the
+saved index at once and tells how old it is. Run `bt index` again to refresh it.
 
 ```text
 bt search "ext:rs" --sort path --descending
@@ -145,7 +150,8 @@ The live index supports the scan terms above and these additional terms.
 
 `bt search --json` returns `query`, `total`, `items` and `drives`. Each item
 has `path`, `type`, `size`, `modified` and `flags`. Each drive has `drive` and
-`state`. A drive state is `live`, `away` or `outdated`.
+`state`. A drive state is `live`, `away` or `outdated`, or `saved` on Linux and
+macOS.
 
 `bt index --json` and `bt index --status --json` return `items` and `drives`.
 Here `items` is the number of indexed items.

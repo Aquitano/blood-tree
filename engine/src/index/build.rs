@@ -1,27 +1,30 @@
 //! Reads whole drives into a new index.
 
 use std::fs::{self, File, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use super::journal::Journal;
-use super::live::Live;
-use super::pipe::{self, HelperError};
 use super::{Excluded, Index, MOST_VOLUMES, Source, Volume};
+use crate::elevation::ElevationError;
 use crate::scan::{Progress, ScanError, Tree};
-use crate::volumes::{VolumeKind, volumes};
+#[cfg(windows)]
+use crate::volumes::volumes;
+use crate::volumes::{VolumeKind, mounted_parts};
 
 /// The built-in drives.
 pub fn followed_drives() -> Vec<String> {
     // Google Drive and its like pretend to be a built-in FAT32 drive, and reading them asks a server for every folder.
     let is_followed = |v: &crate::volumes::Volume| v.kind == VolumeKind::Fixed && v.file_system != "FAT32";
-    let name = |v: crate::volumes::Volume| v.root.to_string_lossy().trim_end_matches('\\').to_owned();
-    volumes().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
+    let name = |v: crate::volumes::Volume| v.root.to_string_lossy().trim_end_matches(MAIN_SEPARATOR).to_owned();
+    mounted_parts().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
 }
 
 impl Volume {
     /// The drive `name` with everything up to now taken as read.
     pub fn at_end(name: String) -> Volume {
-        let (journal, next) = Journal::open(&name).and_then(|journal| journal.end()).unwrap_or_default();
+        #[cfg(windows)]
+        let (journal, next) = super::journal::Journal::open(&name).and_then(|journal| journal.end()).unwrap_or_default();
+        #[cfg(not(windows))]
+        let (journal, next) = (0, 0);
         Volume { name, journal, next }
     }
 }
@@ -31,11 +34,14 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
     let mut sources = Vec::new();
     let mut before = Progress::default();
     for drive in drives {
-        let root = PathBuf::from(format!("{drive}\\"));
+        let root = PathBuf::from(format!("{drive}{MAIN_SEPARATOR}"));
         // What changes during the scan is read again, from the journal where there is one.
         let volume = Volume::at_end(drive.clone());
+        let mut options = excluded.scan_options();
+        // A folder that is listed on its own must not be listed again as a part of another one.
+        options.exclude.extend(drives.iter().filter(|other| *other != drive).map(|other| PathBuf::from(format!("{other}{MAIN_SEPARATOR}"))));
         let mut last = Progress::default();
-        let tree = Tree::scan_with(&root, &excluded.scan_options(), |p| {
+        let tree = Tree::scan_with(&root, &options, |p| {
             last = p;
             on_progress(Progress { files: before.files + p.files, dirs: before.dirs + p.dirs, allocated: before.allocated + p.allocated, total: before.total + p.total })
         })?;
@@ -50,24 +56,47 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
     }))
 }
 
-/// Scans the drives into an index that [`Live::save`] will keep in `file`. Asks for administrator rights when those make it
+#[derive(Debug, thiserror::Error)]
+pub enum HelperError {
+    #[error(transparent)]
+    Elevation(#[from] ElevationError),
+    #[error("the scan was cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<std::io::Error> for HelperError {
+    fn from(error: std::io::Error) -> Self {
+        HelperError::Failed(format!("the scan with administrator rights ended early: {error}"))
+    }
+}
+
+/// Scans the drives into an index that [`Live::save`] will keep in `file`.
+#[cfg(windows)]
+pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<super::Live, HelperError> {
+    Ok(super::Live::new(read_drives(file, drives, excluded, without_admin, on_progress)?, excluded.clone(), file.to_owned()))
+}
+
+/// Scans the drives into an index that will be kept in `file`. Asks for administrator rights on Windows when those make it
 /// faster, unless `without_admin` says to take the slow way.
-pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<Live, HelperError> {
+pub fn read_drives(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<Index, HelperError> {
     let _lock = lock(file)?;
-    let is_wanted = |drive: &&String| !excluded.folders.iter().any(|folder| folder.trim_end_matches('\\').eq_ignore_ascii_case(drive));
+    let is_wanted = |drive: &&String| !excluded.folders.iter().any(|folder| folder.trim_end_matches(MAIN_SEPARATOR).eq_ignore_ascii_case(drive));
     let drives: Vec<String> = drives.iter().filter(is_wanted).cloned().collect();
     if drives.is_empty() {
         return Err(HelperError::Failed("Every drive is left out, so there is nothing to list".to_owned()));
     }
     if drives.len() > MOST_VOLUMES {
-        return Err(HelperError::Failed(format!("The index holds up to {MOST_VOLUMES} drives, and these are {}. Leave some out, such as {}\\", drives.len(), drives[drives.len() - 1])));
+        return Err(HelperError::Failed(format!("The index holds up to {MOST_VOLUMES} drives, and these are {}. Leave some out, such as {}{MAIN_SEPARATOR}", drives.len(), drives[drives.len() - 1])));
     }
-    let index = if without_admin || is_fast(&drives) {
-        scan(&drives, excluded, on_progress).map_err(|error| HelperError::Failed(error.to_string()))?
-    } else {
-        pipe::scan_as_admin(&drives, excluded, on_progress)?
-    };
-    Ok(Live::new(index, excluded.clone(), file.to_owned()))
+    #[cfg(windows)]
+    if !without_admin && !is_fast(&drives) {
+        return super::pipe::scan_as_admin(&drives, excluded, on_progress);
+    }
+    #[cfg(not(windows))]
+    let _ = without_admin;
+    scan(&drives, excluded, on_progress).map_err(|error| HelperError::Failed(error.to_string()))
 }
 
 /// Keeps other processes from building an index in the same place at the same time, which would replace this one.
@@ -87,10 +116,19 @@ pub(super) fn lock(file: &Path) -> Result<File, HelperError> {
 /// Where the index of this user is kept.
 pub fn default_file() -> Option<PathBuf> {
     let kept = std::env::var_os("BLOOD_TREE_INDEX").map(PathBuf::from);
-    kept.or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("blood-tree").join("live.index")))
+    let folder = |variable: &str, inside: &str| Some(PathBuf::from(std::env::var_os(variable).filter(|folder| !folder.is_empty())?).join(inside));
+    let cache = if cfg!(windows) {
+        folder("LOCALAPPDATA", "")
+    } else if cfg!(target_os = "macos") {
+        folder("HOME", "Library/Caches")
+    } else {
+        folder("XDG_CACHE_HOME", "").or_else(|| folder("HOME", ".cache"))
+    };
+    kept.or_else(|| Some(cache?.join("blood-tree").join("live.index")))
 }
 
 /// Whether a scan of these drives by this process would read the file tables, which takes seconds.
+#[cfg(windows)]
 fn is_fast(drives: &[String]) -> bool {
     volumes().iter().filter(|v| drives.iter().any(|drive| v.root == Path::new(&format!("{drive}\\")))).all(|v| !v.is_faster_as_admin)
 }
