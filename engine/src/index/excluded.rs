@@ -68,11 +68,10 @@ impl Excluded {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn takes_over_what_everything_leaves_out() {
         let dir = tempfile::tempdir().unwrap();

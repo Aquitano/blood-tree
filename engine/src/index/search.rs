@@ -613,6 +613,17 @@ mod path_tests {
     use crate::index::{Excluded, Health, Index, Order};
     use crate::scan::{Tree, display_path};
 
+    #[test]
+    fn a_folder_inside_another_one_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("inner")).unwrap();
+        fs::write(dir.path().join("inner").join("a.txt"), b"a").unwrap();
+        let root = display_path(&dir.path().canonicalize().unwrap()).display().to_string();
+        let index = crate::index::build::scan(&[root.clone(), format!("{root}{MAIN_SEPARATOR_STR}inner")], &Excluded::default(), |_| true).unwrap();
+        let request = Request { query: "a.txt".to_owned(), order: Order::default(), limit: 9 };
+        assert_eq!(index.answer(&request, &[Health::Saved; 2]).unwrap().total, 1);
+    }
+
     /// Off Windows a volume can be named like a folder, or not at all.
     #[test]
     fn a_volume_is_found_by_its_whole_path() {
@@ -639,6 +650,7 @@ mod path_tests {
             assert_eq!(found(""), ["|", "|Docs", "|Docs|b.txt", "|Docs|new", "|Docs|new|a.txt"]);
             assert_eq!(found("docs|new|"), ["|Docs|new|a.txt"]);
             assert_eq!(found("in:docs"), ["|Docs|b.txt", "|Docs|new", "|Docs|new|a.txt"]);
+            assert_eq!(found("docs|*.txt"), ["|Docs|b.txt"]);
             assert_eq!(found(&format!("parent:{name}|docs")), ["|Docs|b.txt", "|Docs|new"]);
             assert_eq!(found(&format!("parent:{name}|")), ["|Docs"]);
             if !name.is_empty() {

@@ -107,7 +107,9 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     if pipe::is_running() {
         bail!("The blood-tree window is using the index. Press F5 there, or quit it from the tray first");
     }
-    let drives = if drives.is_empty() { index::followed_drives() } else { drives.into_iter().map(volume_name).collect::<Result<_>>()? };
+    let mut drives = if drives.is_empty() { index::followed_drives() } else { drives.into_iter().map(volume_name).collect::<Result<Vec<_>>>()? };
+    let mut seen = std::collections::HashSet::new();
+    drives.retain(|drive| seen.insert(drive.clone()));
     if drives.is_empty() {
         bail!("No built-in drive can be read, so there is nothing to follow");
     }

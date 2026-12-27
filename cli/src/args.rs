@@ -144,7 +144,7 @@ On Linux and macOS a search finds what was there at the last bt index.")]
     Index {
         /// Drives such as C: on Windows, or folders such as /home elsewhere [default: all built-in drives]
         drives: Vec<String>,
-        /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out]
+        /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out on Windows, nothing elsewhere]
         #[arg(long, value_name = "FOLDER")]
         without: Vec<String>,
         /// Read folders one by one. This takes a minute or more instead of seconds and needs no administrator rights

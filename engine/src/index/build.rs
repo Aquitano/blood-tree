@@ -6,14 +6,16 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use super::{Excluded, Index, MOST_VOLUMES, Source, Volume};
 use crate::elevation::ElevationError;
 use crate::scan::{Progress, ScanError, ScanOptions, Tree};
-use crate::volumes::{VolumeKind, volumes};
+#[cfg(windows)]
+use crate::volumes::volumes;
+use crate::volumes::{VolumeKind, mounted_parts};
 
 /// The built-in drives.
 pub fn followed_drives() -> Vec<String> {
     // Google Drive and its like pretend to be a built-in FAT32 drive, and reading them asks a server for every folder.
     let is_followed = |v: &crate::volumes::Volume| v.kind == VolumeKind::Fixed && v.file_system != "FAT32";
     let name = |v: crate::volumes::Volume| v.root.to_string_lossy().trim_end_matches(MAIN_SEPARATOR).to_owned();
-    volumes().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
+    mounted_parts().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
 }
 
 impl Volume {
@@ -36,8 +38,11 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
         // What changes during the scan is read again, from the journal where there is one.
         let volume = Volume::at_end(drive.clone());
         // Listing a folder by folder is slow, so the ones that are left out by their path are not even opened.
+        let mut exclude = excluded.paths();
+        // A folder that is listed on its own must not be listed again as a part of another one.
+        exclude.extend(drives.iter().filter(|other| *other != drive).map(|other| PathBuf::from(format!("{other}{MAIN_SEPARATOR}"))));
         let mut last = Progress::default();
-        let tree = Tree::scan_with(&root, &ScanOptions { exclude: excluded.paths(), ..ScanOptions::default() }, |p| {
+        let tree = Tree::scan_with(&root, &ScanOptions { exclude, ..ScanOptions::default() }, |p| {
             last = p;
             on_progress(Progress { files: before.files + p.files, dirs: before.dirs + p.dirs, allocated: before.allocated + p.allocated, total: before.total + p.total })
         })?;
