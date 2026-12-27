@@ -7,6 +7,8 @@ bt [PATH]                     what uses the space, largest first
 bt top [PATH]                 the largest files
 bt tree [PATH] --depth 3      folders inside folders
 bt find "QUERY" [PATH]        search
+bt search "QUERY"             search the live Windows index
+bt index [DRIVE ...]          build or show the live index
 bt types [PATH]               space by file type
 bt dupes [PATH]               files that exist more than once
 bt clean [PATH]               what can probably go
@@ -74,6 +76,32 @@ Words that need no quoting in a shell:
 Paths in a search are written the way the system `bt` runs on writes them. In a scan from Windows that you open on Linux, search for `in:C:/Users`.
 
 A folder's size is the size of everything in it. A regular expression looks at the path only when it contains a separator, which is written `\\`. WizTree switches to the path for any backslash, so `/^a.*\.pl$` finds nothing there and works here.
+
+## Live search (Windows)
+
+Build the index once with `bt index`.
+
+This uses all built-in NTFS drives. Add a drive such as `C:` to limit the build. Use `--no-admin` to read folder by folder without asking for administrator rights. `bt index --status` shows the saved index state.
+
+`bt search` asks a running blood-tree window. If none is running, it reads the saved index and catches it up once. If there is no saved index, run `bt index`.
+
+`bt search "ext:rs" --sort path --descending`
+
+Use `--sort name|path|size|modified|extension` to choose the order. Add `--descending` for reverse order.
+
+| Term | `bt search` | `bt find` |
+| --- | --- | --- |
+| `parent:PATH`, `infolder:PATH` | Items directly inside `PATH` | Not supported |
+| `child:NAME` | Folders with a direct child named `NAME` | Not supported |
+| `childcount:N`, `childfilecount:N`, `childfoldercount:N` | Folders with that many direct children | Not supported |
+| `dupe:`, `namedupe:` | Items whose name is shared by another item | Not supported |
+| `sizedupe:` | Files whose size is shared by another file | Not supported |
+| `a>SIZE`, `a<SIZE`, `a=SIZE` | Not supported. Use `size:` | Compares allocated disk space |
+| `*` in a path | Matches within one folder. Use `**` to cross folders | `*` can cross folders |
+
+`bt search --json` returns `query`, `total`, `items` and `drives`. Each `items` entry has `path`, `type`, `size`, `modified` and `flags`, as below. Each `drives` entry has `drive` and `state`. The state is `live`, `away` or `outdated`.
+
+`bt index --json` and `bt index --status --json` return `items` and `drives`. Here, `items` is the number of indexed items.
 
 ## JSON
 

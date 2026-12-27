@@ -4,7 +4,7 @@
 
 <h1 align="center">blood-tree</h1>
 
-<p align="center">See which files and folders use your disk.</p>
+<p align="center">See which files and folders use your disk, or find them by name on Windows.</p>
 
 <p align="center">
   <a href="https://github.com/Aquitano/blood-tree/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aquitano/blood-tree/ci.yml?style=flat-square&label=CI" alt="CI"></a>
@@ -55,6 +55,32 @@ The window combines a file list with a treemap. Click or use the keyboard to
 select items, double-click to open a folder, and press Delete to move selected
 items to the recycle bin after confirmation. Scanning itself only reads.
 
+### Search every file as you type (Windows)
+
+The window finds files and folders by name across all built-in NTFS drives, like
+voidtools Everything, and understands its search syntax. It skips the folders
+you leave out in Everything.
+
+The first index reads drives as administrator in seconds, after Windows asks.
+Without those rights, it took 40 to 60 seconds for 4.5 million items on one SSD
+PC. Other PCs may take longer. Later it follows Windows' change journal without
+administrator rights. If too many changes happened while blood-tree was closed,
+it re-reads the drives in the background without asking. The old list stays
+searchable. F5 starts that rescan too. New, renamed and deleted files appear in
+under a second.
+
+Closing the window keeps blood-tree in the tray. The `...` menu has
+`Start with Windows` and `Keys that open the search`, both off at first.
+
+Right-click opens Explorer's menu with blood-tree's items on top. Different
+folders get a shorter menu. Above 500 selected items, only blood-tree's items
+show. Drag files and folders to Explorer or other programs. Same-drive drops
+move them.
+
+On that PC, the tray used about 190 MB, or 240 MB after Explorer-menu extensions
+loaded. Searches took 1 to 10 ms. The list shows the first 10,000 matches and
+counts all. FTP and HTTP servers, photo tags and music tags are not included.
+
 ### CLI for agents and humans
 
 `bt` prints useful text by default and structured JSON with `--json`.
@@ -84,8 +110,9 @@ restart as administrator when that makes the scan faster.
 
 ## Releases
 
-CI checks the Blood scanner, Rust tests, release builds and a smoke scan on
-Windows, Ubuntu and Apple silicon macOS. Push a tag such as `v0.1.0` to build
+CI checks the Blood scanner, Rust tests and a smoke scan on Windows, Ubuntu and
+Apple silicon macOS. `mise run lint` and `mise run test` run the same checks
+locally. Push a tag such as `v0.1.0` to build
 archives for all three platforms and attach them to a GitHub release.
 Each archive includes a matching `.sha256` file.
 
