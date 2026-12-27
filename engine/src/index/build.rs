@@ -2,20 +2,28 @@
 
 use std::fs::{self, File, TryLockError};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Excluded, Index, MOST_VOLUMES, Source, Volume};
+use super::{Excluded, Index, MOST_VOLUMES, Reading, Source, Volume};
 use crate::elevation::ElevationError;
 use crate::scan::{Progress, ScanError, Tree};
 #[cfg(windows)]
 use crate::volumes::volumes;
 use crate::volumes::{VolumeKind, mounted_parts};
 
+/// Nanoseconds since 1970, which is how Linux and macOS date a folder.
+pub(super) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_nanos() as u64)
+}
+
 /// The built-in drives.
 pub fn followed_drives() -> Vec<String> {
     // Google Drive and its like pretend to be a built-in FAT32 drive, and reading them asks a server for every folder.
     let is_followed = |v: &crate::volumes::Volume| v.kind == VolumeKind::Fixed && v.file_system != "FAT32";
     let name = |v: crate::volumes::Volume| v.root.to_string_lossy().trim_end_matches(MAIN_SEPARATOR).to_owned();
-    mounted_parts().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
+    let drives: Vec<String> = mounted_parts().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect();
+    // A container has no drive of its own, only a root folder that is put together from others.
+    if cfg!(unix) && drives.is_empty() { vec![String::new()] } else { drives }
 }
 
 impl Volume {
@@ -24,7 +32,7 @@ impl Volume {
         #[cfg(windows)]
         let (journal, next) = super::journal::Journal::open(&name).and_then(|journal| journal.end()).unwrap_or_default();
         #[cfg(not(windows))]
-        let (journal, next) = (0, 0);
+        let (journal, next) = (0, now());
         Volume { name, journal, next }
     }
 }
@@ -33,6 +41,7 @@ impl Volume {
 pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(Progress) -> bool) -> Result<Index, ScanError> {
     let mut sources = Vec::new();
     let mut before = Progress::default();
+    let started = now();
     for drive in drives {
         let root = PathBuf::from(format!("{drive}{MAIN_SEPARATOR}"));
         // What changes during the scan is read again, from the journal where there is one.
@@ -51,9 +60,11 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
         before = Progress { files: before.files + last.files, dirs: before.dirs + last.dirs, allocated: before.allocated + last.allocated, total: before.total + last.total };
         sources.push(Source { volume, tree });
     }
-    Ok(Index::new(sources, |tree, id| {
+    let mut index = Index::new(sources, |tree, id| {
         excluded.has(tree.name(id), tree.info(id).flags, || tree.parent(id).map_or_else(String::new, |up| tree.path(up).display().to_string()))
-    }))
+    });
+    index.read = Reading { at: started, took: now().saturating_sub(started) };
+    Ok(index)
 }
 
 #[derive(Debug, thiserror::Error)]

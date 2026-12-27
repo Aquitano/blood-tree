@@ -6,6 +6,8 @@
 mod answer;
 mod build;
 mod change;
+#[cfg(unix)]
+mod dated;
 mod excluded;
 mod file;
 mod folders;
@@ -18,8 +20,11 @@ mod names;
 pub mod pipe;
 #[cfg(test)]
 mod properties;
+mod reread;
 mod search;
 mod slots;
+#[cfg(test)]
+mod steps;
 #[cfg(windows)]
 mod watched;
 
@@ -65,7 +70,15 @@ pub struct Volume {
     pub name: String,
     /// The file system's change journal and how far it has been read, or 0 where there is none.
     pub journal: u64,
+    /// On Linux and macOS, when it was last brought up to date, in nanoseconds since 1970.
     pub next: u64,
+}
+
+/// When all volumes were read whole, in nanoseconds since 1970, and how long that took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Reading {
+    pub at: u64,
+    pub took: u64,
 }
 
 impl Volume {
@@ -165,6 +178,7 @@ fn next_numbering() -> u64 {
 #[derive(Default)]
 pub struct Index {
     pub volumes: Vec<Volume>,
+    read: Reading,
     names: Names,
     /// The first item with each name, and the number of items at the end.
     first: Vec<ItemId>,

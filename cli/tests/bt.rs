@@ -61,23 +61,27 @@ fn failures_have_their_own_exit_codes() {
 /// On Windows the index is the one of the whole user, which a window may be using.
 #[cfg(unix)]
 #[test]
-fn a_saved_index_answers_without_reading_the_disk_again() {
+fn a_search_knows_what_changed_since_the_index_was_built() {
     let dir = sample();
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_bt")).current_dir(dir.path()).env("BLOOD_TREE_INDEX", dir.path().join("live.index")).args(args).output().unwrap();
         (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
     };
-    let none = run(&["search", "holiday"]);
-    assert!(none.0 == Some(1) && none.2.contains("Run bt index"), "{none:?}");
-
+    assert_eq!(run(&["index", "--status"]).0, Some(1), "there is none yet");
     let built = run(&["index", "data", "--json"]);
     assert_eq!(built.0, Some(0), "{built:?}");
     let state: Value = serde_json::from_str(&built.1).unwrap();
-    assert_eq!((&state["items"], &state["drives"][0]["state"]), (&5.into(), &"saved".into()));
+    assert_eq!((&state["items"], &state["drives"][0]["state"]), (&5.into(), &"live".into()));
 
-    fs::remove_file(dir.path().join("data/films/holiday.mp4")).unwrap();
-    let found: Value = serde_json::from_str(&run(&["search", "films/ size:>100k", "--json"]).1).unwrap();
-    let path = dir.path().canonicalize().unwrap().join("data/films/holiday.mp4");
-    assert_eq!((&found["total"], found["items"][0]["path"].as_str()), (&1.into(), path.to_str()));
+    let films = dir.path().canonicalize().unwrap().join("data/films");
+    fs::rename(films.join("holiday.mp4"), films.join("summer.mp4")).unwrap();
+    fs::write(films.parent().unwrap().join("notes.txt"), b"short now").unwrap();
+    let rows = |query: &str| {
+        let found: Value = serde_json::from_str(&run(&["search", query, "--json"]).1).unwrap();
+        found["items"].as_array().unwrap().iter().map(|row| (row["path"].as_str().unwrap().to_owned(), row["size"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(rows("holiday"), []);
+    assert_eq!(rows("films/ size:>100k"), [(films.join("summer.mp4").display().to_string(), 200_000)]);
+    assert_eq!(rows("notes")[0].1, 9);
     assert_eq!(run(&["search", "size:nonsense"]).0, Some(2));
 }

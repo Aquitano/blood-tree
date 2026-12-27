@@ -289,7 +289,7 @@ impl Index {
     }
 
     /// Every folder's path with a separator at the end.
-    fn folder_paths(&self) -> Vec<String> {
+    pub(super) fn folder_paths(&self) -> Vec<String> {
         self.pass_down(String::new(), |name| format!("{name}{MAIN_SEPARATOR}"), |above, name| [above, name.as_str()].concat())
     }
 
@@ -628,7 +628,7 @@ mod path_tests {
         let root = display_path(&dir.path().canonicalize().unwrap()).display().to_string();
         let index = crate::index::build::scan(&[root.clone(), format!("{root}{MAIN_SEPARATOR_STR}inner")], &Excluded::default(), |_| true).unwrap();
         let request = Request { query: "a.txt".to_owned(), order: Order::default(), limit: 9 };
-        assert_eq!(index.answer(&request, &[Health::Saved; 2]).unwrap().total, 1);
+        assert_eq!(index.answer(&request, &[Health::Live; 2]).unwrap().total, 1);
     }
 
     /// Off Windows a volume can be named like a folder, or not at all.
@@ -649,7 +649,7 @@ mod path_tests {
             fs::remove_file(&file).unwrap();
             let found = |query: &str| {
                 let request = Request { query: query.replace('|', MAIN_SEPARATOR_STR), order: Order::default(), limit: 100 };
-                let rows = index.answer(&request, &[Health::Saved]).unwrap().rows;
+                let rows = index.answer(&request, &[Health::Live]).unwrap().rows;
                 let mut paths: Vec<String> = rows.iter().map(|row| row.path.strip_prefix(name).unwrap().replace(MAIN_SEPARATOR_STR, "|")).collect();
                 paths.sort();
                 paths
