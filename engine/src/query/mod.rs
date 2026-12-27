@@ -393,11 +393,12 @@ mod tests {
     #[test]
     fn finds_text_inside_files() {
         let dir = tempfile::tempdir().unwrap();
-        let long = "x".repeat((1 << 20) - 3) + "Needle in a file";
+        // The first read takes 1 MB and the longer form of the text, so each of these begins in it and ends in the next.
+        let long = "x".repeat((1 << 20) + 9) + "Needle in a file";
         let wide: Vec<u8> = "a needle".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let polish: Vec<u8> = "zaŻółĆ".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        // Longer as UTF-8 than as UTF-16, and only its last byte is in the second piece.
-        let japanese = "x".repeat((1 << 20) - 1) + "日本";
+        // Longer as UTF-8 than as UTF-16, and only its last byte is in the second read.
+        let japanese = "x".repeat((1 << 20) + 1) + "日本";
         for (name, text) in [("across.txt", long.as_bytes()), ("wide.txt", &wide), ("polish.txt", &polish), ("japanese.txt", japanese.as_bytes()), ("other.txt", b"nothing")] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
