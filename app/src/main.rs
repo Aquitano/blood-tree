@@ -321,7 +321,8 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.selected_paths(), [dir.path().join("b.txt")]);
+        let tree = rt.state.tree().unwrap();
+        assert_eq!(rt.state.selection().only().map(|id| tree.name(id)), Some("b.txt"));
     }
 
     #[test]
