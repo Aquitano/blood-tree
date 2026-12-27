@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "blood-tree"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blood-tree-engine",
  "dirs",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "blood-tree-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anstream",
  "anyhow",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "blood-tree-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytemuck",

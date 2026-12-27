@@ -29,9 +29,6 @@ Get the archive for Windows, Linux or macOS from the
 [latest release](https://github.com/Aquitano/blood-tree/releases/latest) and
 unpack it. It holds the window, `blood-tree`, and the command line tool, `bt`.
 
-The search page for Windows is newer than v0.1.0, so build blood-tree yourself to
-use it.
-
 ## Build it yourself
 
 You need [mise](https://mise.jdx.dev) and Rust. On Windows, install the MSVC

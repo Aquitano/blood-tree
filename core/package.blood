@@ -1,6 +1,6 @@
 Package {
     name: "bloodtree"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.25"
     caps: [.Scheduler]
     test_caps: [.Env, .Fs]
