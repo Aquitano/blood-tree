@@ -1,6 +1,7 @@
 //! The program around the search: how it starts, waits in the tray without a window, and comes back.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use blood_tree_engine::index::{self, pipe};
 use blood_tree_engine::{autostart, elevation};
@@ -78,7 +79,19 @@ impl State {
 
     /// The window is gone. Returns whether the program should be, too.
     pub fn close_window(&mut self) -> bool {
+        const ON_ITS_WAY: Duration = Duration::from_millis(500);
         self.finder.hide();
+        if self.finder.promised.take().is_some_and(|at| at.elapsed() < ON_ITS_WAY) {
+            // The user closed the window and then started the program again, but the start was heard first.
+            if let Some(app) = self.finder.app() {
+                let open = app.clone();
+                app.update(move |s, tx| {
+                    s.show_window(tx);
+                    open.open();
+                });
+            }
+            return false;
+        }
         // A scan can take more memory than the index, and nobody looks at it anymore.
         self.forget_scan();
         self.finder.is_ending = !(self.settings.keeps_in_tray && self.finder.tray.is_some());

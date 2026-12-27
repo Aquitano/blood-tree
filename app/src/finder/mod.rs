@@ -93,6 +93,8 @@ pub struct Finder {
     app: Option<AppHandle<State>>,
     /// The program is closing, so it cannot show its window to another start of it.
     is_ending: bool,
+    /// When another start of the program last left because this one shows its window.
+    promised: Option<Instant>,
     waker: Option<Waker>,
     messages: (Sender<Message>, Receiver<Message>),
     pub setup: Option<Setup>,
@@ -136,6 +138,7 @@ impl Finder {
             shared: Arc::default(),
             app: None,
             is_ending: false,
+            promised: None,
             waker: None,
             messages: mpsc::channel(),
             setup: None,
@@ -325,7 +328,7 @@ impl Finder {
                 Message::Loaded(Err(error)) => {
                     self.status = Status::Missing;
                     // Without an index there is nothing to wait with in the tray. A window may just not be there yet.
-                    if program::is_background() && self.app.as_ref().is_some_and(|app| !app.is_visible()) {
+                    if program::is_background() && self.promised.is_none() && self.app.as_ref().is_some_and(|app| !app.is_visible()) {
                         self.quit();
                     }
                     self.open_setup();
@@ -552,7 +555,7 @@ impl State {
 
     /// Goes to the search page, or back to what uses the space.
     pub fn open_finder(&mut self, is_open: bool) {
-        if is_open && self.finder.status == Status::Elsewhere && pipe::show_or_wait() {
+        if is_open && self.finder.status == Status::Elsewhere && pipe::show() {
             return;
         }
         if is_open && matches!(self.finder.status, Status::Elsewhere) {
@@ -730,5 +733,14 @@ mod tests {
         state.finder.land(Answer { ids: vec![kept], total: 1, took: Duration::ZERO, numbering: from, is_new: false });
         assert_eq!(state.finder.selection.sorted(), [kept]);
         live.stop();
+    }
+
+    #[test]
+    fn a_close_that_was_on_its_way_does_not_end_a_program_that_promised_its_window() {
+        let mut state = State::new();
+        state.finder.promised = Some(Instant::now());
+        assert!(!state.close_window() && !state.finder.is_ending);
+        state.finder.promised = Instant::now().checked_sub(Duration::from_secs(5));
+        assert!(state.close_window() && state.finder.is_ending);
     }
 }

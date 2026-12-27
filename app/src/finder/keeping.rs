@@ -91,6 +91,7 @@ impl Finder {
                 if !s.finder.is_ending {
                     s.show_window(tx);
                     open.open();
+                    s.finder.promised = Some(Instant::now());
                     let _ = answer.send(true);
                 }
             });

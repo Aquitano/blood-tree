@@ -212,7 +212,8 @@ pub fn show_or_wait() -> bool {
     }
 }
 
-fn show() -> bool {
+/// Brings the running window to the front. Returns whether there is one.
+pub fn show() -> bool {
     let Ok(pipe) = open(&search_pipe()) else { return false };
     let mut owner = 0;
     // SAFETY: the handle belongs to `pipe`, `owner` is a valid out-parameter, and the second call only
