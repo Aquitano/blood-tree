@@ -155,7 +155,6 @@ impl Watched {
     fn look(&mut self, live: &Live, volume: u32, plan: Plan) -> Result<(), Lost> {
         let mut folders = vec![Folder { slot: volume << VOLUME_SHIFT, plan, seen: None }];
         let mut is_root = true;
-        let mut left = Vec::new();
         while !folders.is_empty() {
             let is_listed = |folder: &mut Folder| {
                 if folder.seen.is_none() && (folder.plan.is_new || folder.plan.is_changed) {
@@ -174,12 +173,14 @@ impl Watched {
             }
             is_root = false;
             let found = self.compare(live, &live.read(), folders);
+            let is_folder = |index: &Index, slot| index.item_at(slot).is_some_and(|id| index.is_dir(id));
+            let left: Vec<Slot> = { let index = live.read(); found.gone.iter().copied().filter(|&slot| is_folder(&index, slot)).collect() };
             live.in_steps(&found.gone, |index, &slot| index.update(slot, &[], 0, 0, Flags::default()));
+            // Before anything new can get the number of a folder that went, and with it what was inside.
+            live.remove_inside(&left);
             live.in_steps(&found.updates, |index, new| index.update(new.slot, &[Link { parent: new.parent, name: &new.name }], new.size, new.modified, new.flags));
-            left.extend(found.gone);
             folders = found.inner;
         }
-        live.remove_inside(&left);
         Ok(())
     }
 

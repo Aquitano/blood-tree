@@ -115,9 +115,8 @@ fn all_end_up_in_the_index(root: &Path, source: Source, rounds: Vec<Vec<Step>>) 
     Ok(())
 }
 
-/// Folders that trade names look the same from above.
 #[test]
-fn folders_without_a_journal_can_trade_places() {
+fn folders_without_a_journal_keep_their_own_contents() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let inside = |path: &str| root.join(path);
@@ -125,6 +124,7 @@ fn folders_without_a_journal_can_trade_places() {
         fs::create_dir(inside(folder)).unwrap();
         fs::write(inside(folder).join(file), b"abc").unwrap();
     }
+    fs::create_dir_all(inside("old/deep")).unwrap();
     let volume = Volume { name: crate::scan::display_path(&root).display().to_string(), journal: 0, next: 0 };
     let length = volume.name.len() + 1;
     let tree = Tree::scan(&root, |_| true).unwrap();
@@ -143,7 +143,12 @@ fn folders_without_a_journal_can_trade_places() {
             assert!(Instant::now() < deadline, "{listed:?} instead of {wanted:?}");
         }
     };
-    expect(&["", "a", r"a\in a", "b", r"b\in b"]);
+    // What is new must not take over what was in a folder that went at the same time.
+    fs::remove_dir_all(inside("old")).unwrap();
+    fs::write(inside("a/new"), b"abc").unwrap();
+    expect(&["", "a", r"a\in a", r"a\new", "b", r"b\in b"]);
+    fs::remove_file(inside("a/new")).unwrap();
+    // Folders that trade names look the same from above.
     for (from, to) in [("a", "c"), ("b", "a"), ("c", "b")] {
         fs::rename(inside(from), inside(to)).unwrap();
     }
