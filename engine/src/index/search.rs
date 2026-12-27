@@ -584,11 +584,11 @@ mod tests {
         for (i, name) in ["ſx", "sx", "ababa", "ΟΣ"].into_iter().enumerate() {
             index.update(9000 + i as u32, &[Link { parent: src, name }], 1, 77, Flags::default());
         }
-        let ask = |index: &Index| ["s?", "endwith:aba", "endwith:ba", "diacritics:*οσ", "diacritics:*ος"].map(|query| find(index, query, SortBy::Name, false, 9));
+        let ask = |index: &Index| ["s?", "endwith:aba", "endwith:ba", "diacritics:*ος", "ος"].map(|query| find(index, query, SortBy::Name, false, 9));
         let before = ask(&index);
         let settled = index.settled();
         index.take_settled(settled).unwrap();
         assert_eq!(ask(&index), before);
-        assert_eq!(before, [vec![r"C:\src\sx"], vec![r"C:\src\ababa"], vec![r"C:\src\ababa"], vec!["C:\\src\\ΟΣ"], vec![]]);
+        assert_eq!(before, [vec![r"C:\src\sx"], vec![r"C:\src\ababa"], vec![r"C:\src\ababa"], vec!["C:\\src\\ΟΣ"], vec!["C:\\src\\ΟΣ"]]);
     }
 }

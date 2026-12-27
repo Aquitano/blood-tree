@@ -18,7 +18,12 @@ pub(crate) fn fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    without_accents(text).flat_map(char::to_lowercase).collect()
+    without_accents(text).flat_map(lowercase).collect()
+}
+
+/// A letter as folded text has it. The two small forms of the Greek `Σ` are one, because only its place in a word decides between them.
+pub(crate) fn lowercase(letter: char) -> impl Iterator<Item = char> {
+    letter.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
 }
 
 pub(crate) fn without_accents(text: &str) -> impl Iterator<Item = char> {

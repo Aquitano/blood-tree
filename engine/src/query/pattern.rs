@@ -5,7 +5,7 @@ use std::path::MAIN_SEPARATOR;
 use regex::{Regex, RegexBuilder};
 
 use super::Dialect;
-use crate::names::{Needle, fold, without_accents};
+use crate::names::{Needle, fold, lowercase, without_accents};
 
 #[derive(Clone, Debug)]
 pub enum Pattern {
@@ -50,8 +50,7 @@ impl How {
         match (self.case, self.accents) {
             (true, true) => text.to_owned(),
             (true, false) => without_accents(text).collect(),
-            // Letter by letter like `fold`, because a whole word would give a final `Σ` another form.
-            (false, true) => text.chars().flat_map(char::to_lowercase).collect(),
+            (false, true) => text.chars().flat_map(lowercase).collect(),
             (false, false) => fold(text),
         }
     }

@@ -76,7 +76,7 @@ proptest! {
             let on_disk = walk(&top, |path| !(path.is_dir() && path.ends_with("node_modules")));
             let mut expected: Vec<(String, u64)> = on_disk.iter().map(|(path, size)| (format!("{drive}\\{}", path.strip_prefix(&root).unwrap().display()), *size)).collect();
             expected.sort();
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 live.catch_up_once();
                 let index = live.read();
@@ -86,7 +86,7 @@ proptest! {
                 if listed == expected {
                     break;
                 }
-                // Windows can take a moment to write its journal.
+                // While another program, such as a virus scanner, has a file open, the journal tells of each kind of change once.
                 prop_assert!(Instant::now() < deadline, "{:?} {:?} instead of {:?}", live.health(), listed, expected);
             }
         }
