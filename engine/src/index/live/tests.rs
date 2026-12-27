@@ -98,8 +98,10 @@ fn all_end_up_in_the_index(root: &Path, source: Source, rounds: Vec<Vec<Step>>) 
         let on_disk = walk(&top, |path| !(path.is_dir() && path.ends_with("node_modules")));
         let mut expected: Vec<(String, u64)> = on_disk.iter().map(|(path, size)| (format!("{drive}\\{}", path.strip_prefix(root).unwrap().display()), *size)).collect();
         expected.sort();
-        // ReFS does not tell of every deletion, which only shows when the whole drive is read again.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Without a journal the whole drive is read again after 10 seconds. Only ReFS, which does not tell of every
+        // deletion, may need that.
+        let patience = if Volume::at_end(drive.clone()).has_journal() { 8 } else { 20 };
+        let deadline = Instant::now() + Duration::from_secs(patience);
         loop {
             live.catch_up(&mut followers, &|_| {});
             let index = live.read();

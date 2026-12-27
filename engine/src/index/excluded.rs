@@ -4,7 +4,7 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scan::Flags;
+use crate::scan::{Flags, ScanOptions};
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,9 +38,12 @@ impl Excluded {
         })
     }
 
-    /// The folders that are named by their path, which a scan need not even open.
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.folders.iter().filter(|folder| folder.contains(MAIN_SEPARATOR)).map(PathBuf::from).collect()
+    /// Spares a scan from opening folders that are left out anyway. Those spelled in another case it still opens.
+    pub fn scan_options(&self) -> ScanOptions {
+        let (paths, names): (Vec<&String>, Vec<&String>) = self.folders.iter().partition(|folder| folder.contains(MAIN_SEPARATOR));
+        // No name holds a slash, which means something else to the scanner.
+        let names = names.into_iter().filter(|name| !name.contains('/')).cloned().collect();
+        ScanOptions { exclude: paths.into_iter().map(PathBuf::from).collect(), exclude_names: names, ..ScanOptions::default() }
     }
 
     /// What this user leaves out in Everything, or else only what belongs to the system.
