@@ -39,6 +39,11 @@ const FLAG_NAMES: [(Flags, &str); 10] = [
     (Flags::OFFLINE, "cloud"),
 ];
 
+/// The names that JSON output uses.
+pub fn flag_names(flags: Flags) -> Vec<&'static str> {
+    FLAG_NAMES.iter().filter(|(flag, _)| flags.has(*flag)).map(|(_, name)| *name).collect()
+}
+
 const FOLDERS_PER_TASK: usize = 256;
 const TASKS_PER_WRITE: usize = 256;
 
@@ -86,7 +91,7 @@ impl Report {
             modified: Timestamp::from_second(node.modified.into()).ok().filter(|_| node.modified != 0),
             files: node.files,
             folders: node.dirs,
-            flags: FLAG_NAMES.iter().filter(|(flag, _)| node.flags.has(*flag)).map(|(_, name)| *name).collect(),
+            flags: flag_names(node.flags),
         }
     }
 

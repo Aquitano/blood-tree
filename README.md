@@ -4,7 +4,7 @@
 
 <h1 align="center">blood-tree</h1>
 
-<p align="center">See which files and folders use your disk.</p>
+<p align="center">Find what is using your disk, or search for a file by name.</p>
 
 <p align="center">
   <a href="https://github.com/Aquitano/blood-tree/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Aquitano/blood-tree/ci.yml?style=flat-square&label=CI" alt="CI"></a>
@@ -14,15 +14,25 @@
 
 ---
 
-`blood-tree` finds the files and folders using the most space on a drive. The
-window is for exploring a scan. `bt` gives agents, scripts and people the same
-information from a terminal.
+`blood-tree` scans a folder or drive and shows which files and folders use the
+space. The window gives you a list and a treemap. `bt` gives the same scan to a
+terminal, script or agent. On Windows, live search can index every built-in
+NTFS drive and follow file changes.
 
 <p align="center">
   <img src="assets/readme-screenshot.png" alt="blood-tree showing a folder list beside a treemap" width="100%">
 </p>
 
-## Get started
+## Download
+
+Get the archive for Windows, Linux or macOS from the
+[latest release](https://github.com/Aquitano/blood-tree/releases/latest) and
+unpack it. It holds the window, `blood-tree`, and the command line tool, `bt`.
+
+The search page for Windows is newer than v0.1.0, so build blood-tree yourself to
+use it.
+
+## Build it yourself
 
 You need [mise](https://mise.jdx.dev) and Rust. On Windows, install the MSVC
 toolchain and LLVM (`clang` and `lld-link`) too.
@@ -30,7 +40,7 @@ toolchain and LLVM (`clang` and `lld-link`) too.
 ```sh
 mise trust
 mise install
-mise run run                 # open the window
+mise run app                 # open the window
 mise run bt C:\Users         # use the CLI
 mise run test
 ```
@@ -47,17 +57,54 @@ sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
 The desktop file dialogs also need an `xdg-desktop-portal` backend for your
 desktop environment.
 
-## Two interfaces
+## Use the window
 
-### GUI for humans
+Choose a drive or folder. The window shows a file list beside a treemap. Click
+or use the keyboard to select items. Double-click a folder to open it. `Delete`
+moves the selected items to the Recycle Bin after confirmation. Scanning only
+reads the disk.
 
-The window combines a file list with a treemap. Click or use the keyboard to
-select items, double-click to open a folder, and press Delete to move selected
-items to the recycle bin after confirmation. Scanning itself only reads.
+### Search files as you type on Windows
 
-### CLI for agents and humans
+The search page finds files and folders by name across all built-in NTFS drives.
+It uses the same search syntax as [Everything](https://www.voidtools.com/) and
+skips the folders excluded in Everything.
 
-`bt` prints useful text by default and structured JSON with `--json`.
+blood-tree reads your drives once and then follows every change. You choose how
+it does the first read. As administrator it takes seconds. Without those rights
+it takes about a minute. After that, blood-tree needs no administrator rights,
+and new, renamed and deleted files appear in under a second.
+
+Right-click a result to open Explorer's menu, or drag it to Explorer or another
+program. As in Explorer, a drop on the same drive moves the file.
+
+Closing the window keeps blood-tree in the tray, so the index stays up to date.
+The `...` menu has `Start with Windows` and `Keys that open the search`. Both
+are off at first.
+
+On a PC with 4.5 million files and folders:
+
+| | |
+| --- | --- |
+| A search | 1 to 10 ms |
+| First read without administrator rights | 40 to 60 seconds |
+| Memory in the tray | 190 MB, or 240 MB once Explorer's menu has opened |
+
+Good to know:
+
+- If too much changed while blood-tree was not running, it reads the drives again
+  in the background. You can keep searching the old index. `F5` starts the same
+  read.
+- Windows reports the new size of a file once every program has closed it, so a
+  log that is still open can show an older size.
+- The list shows the first 10,000 matches and counts all of them.
+- Items from different folders get a shorter Explorer menu. Above 500 items, only
+  blood-tree's own entries show.
+- FTP and HTTP servers, photo tags and music tags from Everything are missing.
+
+## Use `bt`
+
+`bt` prints readable text by default. Add `--json` for structured output.
 
 ```sh
 bt top C:\Users --limit 10
@@ -66,14 +113,15 @@ bt snapshot C:\ -o c.btsnap
 bt clean --from c.btsnap --json
 ```
 
-It also supports folder trees, file types, duplicates, clean-up suggestions,
-snapshots, CSV import and export, and drive volumes. The complete command and
-JSON reference is in [cli/README.md](cli/README.md).
+The CLI also supports folder trees, file types, duplicate files, clean-up
+suggestions, snapshots, CSV import and export, and drive volumes. See the
+[complete `bt` reference](cli/README.md) for commands, search syntax and JSON
+fields.
 
 ## How it works
 
 - `core/` scans the filesystem in [Blood](https://blood-lang.org).
-- `engine/` builds reports for the app and CLI, including search, duplicates,
+- `engine/` builds reports for the window and CLI, including search, duplicates,
   snapshots, exports and file actions.
 - `app/` is the Rune window.
 - `cli/` contains `bt`.
@@ -84,10 +132,11 @@ restart as administrator when that makes the scan faster.
 
 ## Releases
 
-CI checks the Blood scanner, Rust tests, release builds and a smoke scan on
-Windows, Ubuntu and Apple silicon macOS. Push a tag such as `v0.1.0` to build
-archives for all three platforms and attach them to a GitHub release.
-Each archive includes a matching `.sha256` file.
+CI checks the Blood scanner, Rust tests and a smoke scan on Windows, Ubuntu and
+Apple silicon macOS. `mise run lint` and `mise run test` run the same checks
+locally. Push a tag such as `v0.1.0` to build archives for all three platforms
+and attach them to a GitHub release. Each archive includes a matching `.sha256`
+file.
 
 ```sh
 git tag -a v0.1.0 -m "Release v0.1.0"

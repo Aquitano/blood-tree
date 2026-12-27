@@ -85,7 +85,7 @@ impl Rule {
             Rule::CrashDumps => (Safe, "Crash reports", "Memory contents saved when a program or Windows crashed. They only help to find the cause of that crash."),
             Rule::PreviousWindows => (Review, "Previous Windows installation", "Without it you cannot go back to the version of Windows from before the last upgrade. Look for personal files in its Users folder, then remove it in Settings, System, Storage, Temporary files."),
             Rule::OldInstallers => (Review, "Old installers in Downloads", "Setup files and disk images from more than 90 days ago. Programs that are already installed do not need them, but some may be programs that run without installing."),
-            Rule::RecycleBin => (Review, "Recycle bin", "Files you already deleted. After this they cannot be restored."),
+            Rule::RecycleBin => (Review, "Recycle Bin", "Files you already deleted. After this they cannot be restored."),
             Rule::VirtualDisks => (Review, "Docker and WSL disks", "Do not delete these files: each one holds a whole Linux system or all Docker images and volumes. To make them smaller, run docker system prune, or delete files inside Linux, and then compact the disk."),
         }
     }
@@ -183,6 +183,19 @@ fn without_dots(path: &Path) -> PathBuf {
     plain
 }
 
+/// Files that hold everything in Docker or in a Linux system on Windows.
+pub(crate) const VIRTUAL_DISKS: [&str; 2] = ["ext4.vhdx", "docker_data.vhdx"];
+
+/// Whether a path is inside a folder that belongs to the system or to installed programs.
+pub(crate) fn is_system_path(path: &str) -> bool {
+    is_on_system(&components(path))
+}
+
+fn is_on_system(path: &[String]) -> bool {
+    const PLACES: [&str; 8] = ["windows", "program files", "program files (x86)", "programdata", "applications", "usr", "opt", "var"];
+    path.iter().find(|part| !part.ends_with(':')).is_some_and(|first| PLACES.contains(&first.as_str()))
+}
+
 fn components(path: &str) -> Vec<String> {
     path.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_lowercase).collect()
 }
@@ -209,7 +222,7 @@ impl Finder<'_> {
         if self.has(id, "trim.txt") && self.has(id, "readme") && self.has(id, "00") {
             return finding(Rule::GoBuildCache, vec![id], id);
         }
-        let disks: Vec<NodeId> = ["ext4.vhdx", "docker_data.vhdx"].iter().filter_map(|name| self.child(id, name)).collect();
+        let disks: Vec<NodeId> = VIRTUAL_DISKS.iter().filter_map(|name| self.child(id, name)).collect();
         let first = *disks.first()?;
         finding(Rule::VirtualDisks, disks, first).filter(|_| !self.is_on_system(first))
     }
@@ -426,10 +439,7 @@ impl Finder<'_> {
 
     /// Whether this is inside a folder that belongs to the system or to installed programs.
     fn is_on_system(&self, id: NodeId) -> bool {
-        const PLACES: [&str; 8] =
-            ["windows", "program files", "program files (x86)", "programdata", "applications", "usr", "opt", "var"];
-        let path = self.path(id);
-        path.iter().find(|part| !part.ends_with(':')).is_some_and(|first| PLACES.contains(&first.as_str()))
+        is_on_system(&self.path(id))
     }
 
     /// Whether a program was installed here, so nothing in it is ours to suggest.
@@ -519,7 +529,7 @@ mod tests {
                 only("Old temporary files", &[r"Users\me\AppData\Local\Temp\left"]),
                 only("Package manager caches", &[r"Users\me\.cargo\registry\cache"]),
                 only("Packages and build output in hidden folders", &[r"Users\me\.tool\projects\web\node_modules"]),
-                only("Recycle bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
+                only("Recycle Bin", &[r"$Recycle.Bin\S-1\$R1.zip"]),
                 only("Rust build folders", &[r"Users\me\.tool\projects\rust\target\debug"]),
                 only("node_modules folders", &[r"Users\me\code\app\node_modules"]),
             ]

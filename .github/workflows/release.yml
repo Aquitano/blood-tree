@@ -15,6 +15,10 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  check:
+    name: Check
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.name }})
     strategy:
@@ -57,15 +61,6 @@ jobs:
           fi
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.2.9
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check the scanner
-        shell: bash
-        working-directory: core
-        run: |
-          blood check
-          blood test
-          blood lint
-      - name: Test the workspace
-        run: cargo test --locked --workspace
       - name: Build Unix programs
         if: runner.os != 'Windows'
         run: cargo build --locked --release --workspace
@@ -105,7 +100,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -41,6 +41,12 @@ pub fn relaunch_elevated(args: &[OsString]) -> Result<(), ElevationError> {
     platform::relaunch_elevated(args)
 }
 
+/// Like [`relaunch_elevated`], but without showing a window.
+#[cfg(windows)]
+pub(crate) fn run_elevated(args: &[OsString]) -> Result<(), ElevationError> {
+    platform::start_elevated(args, false)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::{OsStr, OsString};
@@ -52,7 +58,7 @@ mod platform {
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::ElevationError;
 
@@ -73,6 +79,10 @@ mod platform {
     }
 
     pub fn relaunch_elevated(args: &[OsString]) -> Result<(), ElevationError> {
+        start_elevated(args, true)
+    }
+
+    pub fn start_elevated(args: &[OsString], is_shown: bool) -> Result<(), ElevationError> {
         let verb = wide(OsStr::new("runas"));
         let program = wide(std::env::current_exe()?.as_os_str());
         let folder = wide(std::env::current_dir()?.as_os_str());
@@ -85,7 +95,7 @@ mod platform {
             lpFile: program.as_ptr(),
             lpParameters: parameters.as_ptr(),
             lpDirectory: folder.as_ptr(),
-            nShow: SW_SHOWNORMAL,
+            nShow: if is_shown { SW_SHOWNORMAL } else { SW_HIDE },
             ..Default::default()
         };
         // SAFETY: every string is NUL-terminated and outlives the call.

@@ -1,0 +1,69 @@
+// Kernel: find_names compares the needle's first and last byte of 32 positions at once, ignoring ASCII case.
+// Reference: core/names_tests.blood#ref_find_names
+// Test: core/names_tests.blood#the search kernel finds what a plain loop finds
+/// Finds text in the names of the live index, which lie behind each other with a NUL before and after each.
+namespace bloodtree
+
+priv const LANES: u64 = 32
+
+/// Lets a letter match in both cases: `(byte | fold) == wanted`. Other bytes have to be equal.
+@derive(Copy)
+priv struct Probe { fold: u8, wanted: u8 }
+
+priv fn probe(lower: u8) -> Probe {
+    Probe { fold: if lower >= 'a' && lower <= 'z' { 0x20 } else { 0 }, wanted: lower }
+}
+
+/// Writes the number of every name that holds `needle` to `found`, in order, and returns how many there are.
+///
+/// `needle` is lowercase ASCII and may start or end with the NUL that surrounds each name. `found` has room for every name.
+@export("bt_find_names")
+pub fn c_find_names(text: [u8], needle: [u8], mut found: [u32]) -> u64 { find_names(text, needle, mut found) }
+
+priv fn find_names(text: [u8], needle: [u8], mut found: [u32]) -> u64 {
+    let width = needle.len()
+    if width == 0 || width > text.len() { return 0 }
+    let first = probe(needle[0])
+    let last = probe(needle[width - 1])
+    let first_fold = std.simd.u8x32.splat(first.fold)
+    let first_wanted = std.simd.u8x32.splat(first.wanted)
+    let last_fold = std.simd.u8x32.splat(last.fold)
+    let last_wanted = std.simd.u8x32.splat(last.wanted)
+    let nul = std.simd.u8x32.splat(0)
+    let count: u64 = 0
+    // The name that the block at `at` begins in. The text starts with the NUL of name 0.
+    let name: u32 = 0
+    let listed: u32 = 0xFFFF_FFFF
+    let at: u64 = 0
+    // The last block may reach past the end, so it is read with padding.
+    let starts = text.len() - width + 1
+    while at < starts {
+        let whole = at + width - 1 + LANES <= text.len()
+        let head = if whole { std.simd.u8x32.load_slice(text, at) } else { std.simd.u8x32.load_tail(text, at, 1) }
+        let tail = if whole { std.simd.u8x32.load_slice(text, at + width - 1) } else { std.simd.u8x32.load_tail(text, at + width - 1, 1) }
+        let hits = std.simd.boolx32.bitmask(((head | first_fold) == first_wanted) & ((tail | last_fold) == last_wanted))
+        let ends = std.simd.boolx32.bitmask(head == nul)
+        while hits != 0 {
+            let bit = std.u32.trailing_zeros(hits)
+            hits = hits & (hits - 1)
+            // A name's own NUL belongs to it, so the NULs up to and including this byte count.
+            let holder = name + std.u32.popcount(ends & (0xFFFF_FFFFu32 >> (31 - bit)))
+            if holder == listed || !matches_at(text, at + bit.to_u64(), needle) { continue }
+            listed = holder
+            found[count] = holder - 1
+            count += 1
+        }
+        name += std.u32.popcount(ends)
+        at += LANES
+    }
+    count
+}
+
+priv fn matches_at(text: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for i in 0..needle.len() {
+        let p = probe(needle[i])
+        if text[at + i] | p.fold != p.wanted { return false }
+    }
+    true
+}

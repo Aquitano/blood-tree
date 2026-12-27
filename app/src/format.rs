@@ -61,6 +61,15 @@ pub fn date(unix_seconds: u32) -> String {
     }
 }
 
+/// The local day and minute, or nothing when the time is unknown.
+#[cfg(windows)]
+pub fn date_time(unix_seconds: u32) -> String {
+    match Timestamp::from_second(unix_seconds.into()) {
+        Ok(time) if unix_seconds != 0 => time.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

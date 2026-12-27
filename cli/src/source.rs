@@ -25,8 +25,8 @@ pub fn open(path: Option<&Path>, options: &Options) -> Result<Report> {
     let folder = tree
         .find_path(path)
         .filter(|&id| tree.is_dir(id))
-        .ok_or_else(|| anyhow!("{} has no folder {}. Run bt --from {0} to see what it covers", file.display(), path.display()))?;
-    let subtree = tree.subtree(folder).map_err(|_| anyhow!("could not cut {} out of {}", path.display(), file.display()))?;
+        .ok_or_else(|| anyhow!("{0} does not contain folder {1}. Run bt --from {0} to list its contents", file.display(), path.display()))?;
+    let subtree = tree.subtree(folder).map_err(|_| anyhow!("could not open folder {} from {}", path.display(), file.display()))?;
     Ok(Report::new(subtree))
 }
 
@@ -59,12 +59,12 @@ fn scan(path: &Path, options: &Options) -> Result<Report> {
     drop(spinner);
     let is_slow_drive = cfg!(windows) && path.parent().is_none() && started.elapsed() > Duration::from_secs(10);
     if is_slow_drive && report.as_ref().is_ok_and(|r| r.tree.method() == Method::Walk) {
-        anstream::eprintln!("A terminal with administrator rights scans a whole NTFS drive much faster.");
+        anstream::eprintln!("A terminal with administrator rights can scan a whole NTFS drive much faster.");
     }
     report.map_err(|error| match error {
         ScanError::Unreadable(_) if !path.exists() => anyhow!("{} does not exist", path.display()),
-        ScanError::Unreadable(_) if path.is_file() => anyhow!("{} is a file. To read a snapshot or CSV, use --from", path.display()),
-        ScanError::Unreadable(_) => anyhow!("{error}. Your account may not have access, so try a terminal with administrator rights"),
+        ScanError::Unreadable(_) if path.is_file() => anyhow!("{} is a file. Use --from to read a snapshot or CSV", path.display()),
+        ScanError::Unreadable(_) => anyhow!("{error}. Your account may not have access. Try a terminal with administrator rights"),
         error => anyhow!("{error}"),
     })
 }

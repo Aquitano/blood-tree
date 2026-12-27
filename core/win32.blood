@@ -18,6 +18,8 @@ priv shareable extern service Kernel {
     fn read_result(handle: u64, request: u64, mut done: u32, wait: i32) -> i32 = "GetOverlappedResult";
     fn file_size(handle: u64, mut size: u64) -> i32 = "GetFileSizeEx";
     fn control(handle: u64, code: u32, @ptr input: [u8], input_size: u32, @ptr mut output: [u8], output_size: u32, mut written: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn open_by_id(volume: u64, @ptr id: [u64], access: u32, share: u32, security: u64, flags: u32) -> u64 = "OpenFileById";
+    fn query(handle: u64, mut status: IoStatus, @ptr mut buf: [u8], size: u32, class: u32) -> i32 = "NtQueryInformationFile";
     fn disk_space(@ptr path: [u16], mut free_to_caller: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
     fn close(handle: u64) -> i32 = "CloseHandle";
     fn last_error() -> u32 = "GetLastError";

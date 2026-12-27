@@ -73,6 +73,7 @@ struct View {
     node_count: usize,
     names: usize,
     name_bytes: usize,
+    records: usize,
     method: u32,
 }
 
@@ -178,6 +179,8 @@ pub struct Tree {
     method: Method,
     nodes: NonNull<[Node]>,
     names: NonNull<str>,
+    /// The number of each node in the file system, where there are such numbers.
+    records: Option<NonNull<[u32]>>,
     _owner: Owner,
 }
 
@@ -233,7 +236,8 @@ impl Tree {
         };
         let names = str::from_utf8(names).map_err(|_| ScanError::Scanner)?;
         let method = if view.method == 1 { Method::Mft } else { Method::Walk };
-        let tree = Tree { root: display_path(&verbatim), method, nodes: nodes.into(), names: names.into(), _owner: Owner::Blood(handle) };
+        let records = NonNull::new(view.records as *mut u32).map(|first| NonNull::slice_from_raw_parts(first, view.node_count));
+        let tree = Tree { root: display_path(&verbatim), method, nodes: nodes.into(), names: names.into(), records, _owner: Owner::Blood(handle) };
         if tree.is_unreadable(ROOT) && tree.children(ROOT).is_empty() {
             return Err(ScanError::Unreadable(root.to_owned()));
         }
@@ -246,7 +250,7 @@ impl Tree {
         check_layout(&nodes, &names)?;
         let owner = Owner::Rust(nodes, names);
         let Owner::Rust(nodes, names) = &owner else { unreachable!() };
-        Ok(Tree { root, method: Method::Walk, nodes: nodes.as_slice().into(), names: names.as_str().into(), _owner: owner })
+        Ok(Tree { root, method: Method::Walk, nodes: nodes.as_slice().into(), names: names.as_str().into(), records: None, _owner: owner })
     }
 
     pub fn method(&self) -> Method {
@@ -261,6 +265,17 @@ impl Tree {
     fn names(&self) -> &str {
         // SAFETY: as in `nodes`, and it was checked to be UTF-8 when the tree was made.
         unsafe { self.names.as_ref() }
+    }
+
+    /// The low 32 bits of a file's number on its NTFS volume. Elsewhere this is only the node's id.
+    /// The root always has the number that the root of a volume has, even when it is some other folder.
+    pub fn record(&self, id: NodeId) -> u32 {
+        // SAFETY: as in `nodes`. `bt_view` gives as many numbers as nodes.
+        self.records.map_or(id, |records| unsafe { records.as_ref() }[id as usize])
+    }
+
+    pub fn has_records(&self) -> bool {
+        self.records.is_some()
     }
 
     pub fn ids(&self) -> Range<NodeId> {

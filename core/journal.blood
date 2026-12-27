@@ -1,0 +1,220 @@
+/// Follows what changes on an NTFS volume, without administrator rights.
+///
+/// NTFS lists every change in its journal. For a normal user it leaves the names out, so the numbers of
+/// the changed files come first, and `look` then asks each file for its names and folders.
+namespace bloodtree
+
+priv const FSCTL_QUERY_USN_JOURNAL: u32 = 0x9_00F4
+priv const FSCTL_READ_UNPRIVILEGED_USN_JOURNAL: u32 = 0x9_03AB
+priv const FILE_TRAVERSE: u32 = 0x20
+priv const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000
+
+priv const NETWORK_OPEN_INFORMATION: u32 = 34
+priv const HARD_LINK_INFORMATION: u32 = 46
+priv const ATTRIBUTE_TAG_INFO: u32 = 9
+priv const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32.cast_signed()
+
+priv const ERROR_FILE_NOT_FOUND: u32 = 2
+priv const ERROR_HANDLE_EOF: u32 = 38
+priv const ERROR_INVALID_PARAMETER: u32 = 87
+/// The journal no longer reaches back to where the reader stopped, or it was made anew.
+priv const ERROR_JOURNAL_DELETE_IN_PROGRESS: u32 = 1178
+priv const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179
+priv const ERROR_JOURNAL_ENTRY_DELETED: u32 = 1181
+
+priv const READ_BYTES: u64 = 65536
+
+/// Mirrored by `Position` in `engine/src/index/journal.rs`.
+@repr(C)
+@derive(Copy)
+pub struct Position {
+    /// Which journal this is, because a volume can get a new one.
+    pub journal: u64
+    pub next: u64
+}
+
+/// Mirrored by `Change` in `engine/src/index/journal.rs`.
+@repr(C)
+@derive(Copy)
+pub struct Change {
+    /// The file's number with its sequence in the upper 16 bits, which tells it from later files with the same number.
+    pub file: u64
+    pub parent: u64
+    pub reason: u32
+    pub attributes: u32
+}
+
+/// Mirrored by `Look` in `engine/src/index/journal.rs`.
+@repr(C)
+@derive(Copy)
+pub struct Look {
+    pub size: u64
+    pub modified: u32
+    pub flags: u16
+    /// How many names were written.
+    pub links: u16
+    pub name_bytes: u32
+}
+
+/// Mirrored by `Link` in `engine/src/index/journal.rs`.
+@repr(C)
+@derive(Copy)
+pub struct LinkAt { pub parent: u32, pub name_len: u32 }
+
+/// Opens the volume that holds the folder `root` and returns 0 when that fails.
+@target(os: "windows")
+@export("bt_journal_open")
+pub fn c_journal_open(root: [u8]) -> u64 {
+    let path = std.text.from_utf8_lossy(root)
+    provide { Kernel } {
+        let handle = Kernel.create_file(std.sys.utf8_to_utf16_nul(path), FILE_TRAVERSE, SHARE_ALL, .None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+        if handle == std.u64.MAX { 0 } else { handle }
+    }
+}
+
+@target(os: "windows")
+@export("bt_journal_close")
+pub fn c_journal_close(handle: u64) {
+    provide { Kernel } { let _ = Kernel.close(handle) }
+}
+
+/// Where the journal ends now. Returns 0 when the volume keeps none.
+@target(os: "windows")
+@export("bt_journal_end")
+pub fn c_journal_end(handle: u64, mut out: Position) -> i32 {
+    provide { Kernel } {
+        let data: Vec<u8> = Vec.zeroed_u8(80)
+        let written: u32 = 0
+        if Kernel.control(handle, FSCTL_QUERY_USN_JOURNAL, [], 0, mut data, 80, mut written, 0) == 0 { return 0 }
+        out = Position { journal: std.bytes.load_u64_le(data, 0), next: std.bytes.load_u64_le(data, 16) }
+        1
+    }
+}
+
+/// Fills `out` with changes from `at` on and moves `at` behind them. Returns how many there are, -1 when
+/// the volume does not answer, or -2 when the changes since `at` are lost.
+@target(os: "windows")
+@export("bt_journal_read")
+pub fn c_journal_read(handle: u64, mut at: Position, mut out: [Change]) -> i32 {
+    provide { Kernel } { read_journal(handle, mut at, mut out) }
+}
+
+priv fn read_journal(handle: u64, mut at: Position, mut out: [Change]) -> i32 needs { Kernel } {
+    // READ_USN_JOURNAL_DATA_V1: start, reasons, only on close, timeout, wait for, journal, versions 2 to 3.
+    let request: Vec<u8> = Vec.zeroed_u8(48)
+    request.put_u64_le(0, at.next)
+    request.put_u32_le(8, 0xFFFF_FFFF)
+    request.put_u64_le(32, at.journal)
+    request.put_u16_le(40, 2)
+    request.put_u16_le(42, 3)
+    // A record takes at least 64 bytes, so what comes in always fits.
+    let bytes = std.num.min(READ_BYTES, out.len() * 64 + 8)
+    let data: Vec<u8> = Vec.zeroed_u8(bytes)
+    let written: u32 = 0
+    if Kernel.control(handle, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, request, 48, mut data, bytes.to_u32(), mut written, 0) == 0 {
+        return match Kernel.last_error() {
+            ERROR_HANDLE_EOF => 0
+            ERROR_JOURNAL_ENTRY_DELETED | ERROR_INVALID_PARAMETER | ERROR_JOURNAL_NOT_ACTIVE | ERROR_JOURNAL_DELETE_IN_PROGRESS => -2
+            _ => -1
+        }
+    }
+    let end = std.num.min(written.to_u64(), bytes)
+    if end < 8 { return -1 }
+    let count = parse_changes(data.view_of()[8..end], mut out)
+    at.next = std.bytes.load_u64_le(data, 0)
+    count.to_i32()
+}
+
+/// Reads `USN_RECORD`s of version 2, which NTFS uses for its own numbers, and 3 with 128-bit ones.
+priv fn parse_changes(data: [u8], mut out: [Change]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at + 60 <= data.len() && count < out.len() {
+        let length = std.bytes.load_u32_le(data, at).to_u64()
+        let version = std.bytes.load_u16_le(data, at + 4)
+        if length < 60 || length > data.len() - at { break }
+        if version == 2 || (version == 3 && length >= 76) {
+            // From the parent on, version 3 has everything 8 or 16 bytes later.
+            let (parent, later): (u64, u64) = if version == 2 { (16, 0) } else { (24, 16) }
+            out[count] = Change {
+                file: std.bytes.load_u64_le(data, at + 8),
+                parent: std.bytes.load_u64_le(data, at + parent),
+                reason: std.bytes.load_u32_le(data, at + 40 + later),
+                attributes: std.bytes.load_u32_le(data, at + 52 + later),
+            }
+            count += 1
+        }
+        at += length
+    }
+    count
+}
+
+/// Finds out what `file` is now. Writes its links to `links` and their names one after the other to `names`.
+/// Returns 1, or 2 when there are more names than fit, or 0 when the file is gone, or -1 when Windows does not say.
+@target(os: "windows")
+@export("bt_journal_look")
+pub fn c_journal_look(volume: u64, file: u64, mut out: Look, mut links: [LinkAt], mut names: [u8]) -> i32 {
+    provide { Kernel } {
+        // FILE_ID_DESCRIPTOR { size, type 0 for a 64-bit number, number }
+        let id: [u64; 3] = [24, file, 0]
+        let handle = Kernel.open_by_id(volume, id, FILE_READ_ATTRIBUTES, SHARE_ALL, 0, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        if handle == std.u64.MAX {
+            let error = Kernel.last_error()
+            return if error == ERROR_INVALID_PARAMETER || error == ERROR_FILE_NOT_FOUND { 0 } else { -1 }
+        }
+        let known = look_at(handle, mut out, mut links, mut names)
+        let _ = Kernel.close(handle)
+        known
+    }
+}
+
+priv fn look_at(handle: u64, mut out: Look, mut links: [LinkAt], mut names: [u8]) -> i32 needs { Kernel } {
+    // FILE_NETWORK_OPEN_INFORMATION { created, accessed, written, changed, allocated, size, attributes }
+    let info: Vec<u8> = Vec.zeroed_u8(56)
+    let status = IoStatus { status: 0, information: 0 }
+    if Kernel.query(handle, mut status, mut info, 56, NETWORK_OPEN_INFORMATION) < 0 { return -1 }
+    let attributes = std.bytes.load_u32_le(info, 48)
+    out.size = std.bytes.load_u64_le(info, 40)
+    out.modified = unix_seconds(std.bytes.load_u64_le(info, 16))
+    out.flags = attribute_flags(attributes)
+    if attributes & ATTRIBUTE_REPARSE_POINT != 0 {
+        let tag: Vec<u8> = Vec.zeroed_u8(8)
+        if Kernel.file_info(handle, ATTRIBUTE_TAG_INFO, mut tag, 8) != 0 && std.bytes.load_u32_le(tag, 4) & REPARSE_NAME_SURROGATE != 0 {
+            out.flags = out.flags | FLAG_LINK
+        }
+    }
+    let list: Vec<u8> = Vec.zeroed_u8(4096)
+    let answer = Kernel.query(handle, mut status, mut list, 4096, HARD_LINK_INFORMATION)
+    if answer == STATUS_BUFFER_OVERFLOW {
+        let wanted = std.num.clamp(std.bytes.load_u32_le(list, 0), 4096, 1_048_576)
+        list = Vec.zeroed_u8(wanted.to_u64())
+        answer = Kernel.query(handle, mut status, mut list, wanted, HARD_LINK_INFORMATION)
+    }
+    if answer < 0 { return -1 }
+    if read_links(list, mut out, mut links, mut names) { 1 } else { 2 }
+}
+
+/// Reads a `FILE_LINKS_INFORMATION`. Returns whether all names did fit.
+priv fn read_links(list: [u8], mut out: Look, mut links: [LinkAt], mut names: [u8]) -> bool {
+    let count = std.bytes.load_u32_le(list, 4)
+    let at: u64 = 8
+    out.links = 0
+    out.name_bytes = 0
+    for _ in 0..count {
+        if at + 20 > list.len() || out.links.to_u64() == links.len() { return false }
+        let next = std.bytes.load_u32_le(list, at).to_u64()
+        let units = std.bytes.load_u32_le(list, at + 16).to_u64()
+        if units > 32768 || at + 20 + units * 2 > list.len() { return false }
+        let name = std.bytes.Bytes.new()
+        push_utf16(mut name, list[at + 20..at + 20 + units * 2])
+        let from = out.name_bytes.to_u64()
+        if from + name.len() > names.len() { return false }
+        let _ = std.slice.copy_bytes(mut names[from..from + name.len()], name)
+        links[out.links.to_u64()] = LinkAt { parent: std.bytes.load_u64_le(list, at + 8).to_u32(), name_len: name.len().to_u32() }
+        out.links += 1
+        out.name_bytes += name.len().to_u32()
+        if next == 0 { return true }
+        at += next
+    }
+    true
+}

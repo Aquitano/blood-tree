@@ -52,7 +52,7 @@ pub fn header(s: &State, k: &Kit) -> El {
         );
     }
     let colors = match s.settings.color_by {
-        ColorBy::Type => "Colour by type",
+        ColorBy::Type => "Color by type",
         ColorBy::Age => "Colour by age",
     };
     row().key("map-header").w_full().h(super::HEADER).pl(4.0).pr(super::EDGE).gap(10.0).items_center().child(row().shrink().gap(4.0).items_center().child(up).child(path)).child(spacer()).child(legend(s, k)).child(
@@ -65,7 +65,7 @@ pub fn header(s: &State, k: &Kit) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| {
                 let by = s.settings.color_by;
                 let mut menu = PopupMenu::new()
-                    .item(PopupItem::new("type", "Colour by type").checked(by == ColorBy::Type))
+                    .item(PopupItem::new("type", "Color by type").checked(by == ColorBy::Type))
                     .item(PopupItem::new("age", "Colour by age").checked(by == ColorBy::Age));
                 if s.volume().is_some() {
                     menu = menu.separator().item(PopupItem::new("free", "Show free space").checked(s.settings.free_space));

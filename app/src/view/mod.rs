@@ -1,7 +1,9 @@
 //! The window: top bar, lists on the left, treemap on the right, status line below.
 
-mod lists;
+mod dialogs;
+pub mod lists;
 mod map;
+pub mod menu;
 mod start;
 
 use std::path::PathBuf;
@@ -9,17 +11,20 @@ use std::path::PathBuf;
 use blood_tree_engine::saved;
 use blood_tree_engine::scan::ROOT;
 use rune::{Cursor, Cx, El, FileDialogOptions, FileDialogResult, Key, KeyEvent, Mods, Phase, PointerButton, PopupAnchor, PopupItem, PopupMenu, Spring, TextEdit, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, Menu, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Menu, TextInput};
 
+use menu::Item;
+
+use crate::finder;
 use crate::format::{bytes, counted};
 use crate::settings::{DIVIDER_RANGE, FastScan, Theme};
-use crate::state::{BIN, CONFIRM_BUTTON, FAST_BUTTON, Job, NORMAL_BUTTON, REMEMBER_BOX, State, Tab};
+use crate::state::{Job, State, Tab};
 use crate::{icons, theme};
 
-const TOP_BAR: f32 = 44.0;
+pub const TOP_BAR: f32 = 44.0;
 const HEADER: f32 = 32.0;
-const STATUS: f32 = 26.0;
-const EDGE: f32 = 10.0;
+pub const STATUS: f32 = 26.0;
+pub const EDGE: f32 = 10.0;
 
 const FILE_MANAGER: &str = if cfg!(windows) { "Explorer" } else if cfg!(target_os = "macos") { "Finder" } else { "file manager" };
 
@@ -29,13 +34,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.settings.theme.is_dark(cx.system_dark());
     let k = theme::kit(dark);
     let mut layer = Vec::new();
-    let body = match (&s.job, &s.report) {
+    let disk = || match (&s.job, &s.report) {
         (Some(job), _) => scanning(job, s, &k),
         (None, Some(_)) => results(s, &k),
         (None, None) => start::view(s, &k),
     };
-    confirm_dialog(s, &k, &mut layer);
-    speed_dialog(s, &k, &mut layer);
+    let body = finder::view::page(s, &k, &mut layer).unwrap_or_else(disk);
+    dialogs::confirm_dialog(s, &k, &mut layer);
+    dialogs::speed_dialog(s, &k, &mut layer);
     if let Some(request) = &s.popup {
         let menu = Menu::from_popup_menu("popup", request, |s: &mut State, picked, tx: &mut Tx| {
             s.popup = None;
@@ -43,7 +49,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
         menu.build(&k, &mut layer);
     }
-    keys_dialog(s, &k, &mut layer);
+    dialogs::keys_dialog(s, &k, &mut layer);
     let root = col()
         .w_full()
         .h_full()
@@ -62,6 +68,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_layout(|s: &mut State, [_, _, w, _]| s.set_widths(w, s.settings.divider))
         .on_drop_files(|s: &mut State, paths, _| {
             if let Some(folder) = paths.iter().find(|p| p.is_dir()) {
+                if s.finder.is_open {
+                    s.open_finder(false);
+                }
                 s.scan_picked(folder.clone());
             }
         })
@@ -71,7 +80,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(root, layer)
 }
 
-pub(super) fn line(k: &Kit) -> El {
+pub fn line(k: &Kit) -> El {
     // Rounds to one device pixel at 100 and 125 %, where a full point would alternate between one and two.
     el().w_full().h(0.8).pixel_snap(true).fill(theme::rule(k))
 }
@@ -176,11 +185,12 @@ fn top_bar(s: &State, k: &Kit) -> El {
         .key("top-bar")
         .w_full()
         .h(TOP_BAR)
-        .pl(EDGE - 8.0)
+        .pl(if cfg!(windows) { EDGE } else { EDGE - 8.0 })
         .pr(EDGE)
         .gap(4.0)
         .items_center()
         .fill(theme::chrome(k))
+        .child(finder::view::switch(s, k))
         .child(place)
         .child(
             Button::new("Rescan")
@@ -210,7 +220,7 @@ fn search_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-pub(super) fn more_button(k: &Kit) -> El {
+pub fn more_button(k: &Kit) -> El {
     row()
         .key("more")
         .role("button")
@@ -229,8 +239,9 @@ fn open_more(s: &mut State, tx: &mut Tx) {
     let choices = |options: [(&'static str, &'static str, bool); 3]| {
         PopupMenu::new().items(options.map(|(id, title, is_on)| PopupItem::new(id, title).checked(is_on)))
     };
-    let mut menu = PopupMenu::new();
-    if s.report.is_some() {
+    let is_finding = s.finder.is_open;
+    let mut menu = finder::view::more_items(s, PopupMenu::new());
+    if s.report.is_some() && !is_finding {
         menu = menu
             .item(PopupItem::new("compare", "Compare with an earlier scan..."))
             .item(PopupItem::new("save", "Save this scan..."))
@@ -243,17 +254,17 @@ fn open_more(s: &mut State, tx: &mut Tx) {
         "Theme",
         choices([("system", "Same as system", theme == Theme::System), ("light", "Light", theme == Theme::Light), ("dark", "Dark", theme == Theme::Dark)]),
     );
-    if cfg!(windows) {
+    if cfg!(windows) && !is_finding {
         let fast = s.settings.fast_scan;
         menu = menu.submenu(
             "Scan drives as administrator",
             choices([("ask", "Ask each time", fast == FastScan::Ask), ("always", "Always", fast == FastScan::Always), ("never", "Never", fast == FastScan::Never)]),
         );
     }
-    if s.can_elevate() {
+    if s.can_elevate() && !is_finding {
         menu = menu.item(PopupItem::new("elevate", "Restart as administrator..."));
     }
-    let mut keys = PopupItem::new("keys", "Keys and mouse");
+    let mut keys = if is_finding { PopupItem::new("syntax", "What the search understands") } else { PopupItem::new("keys", "Keys and mouse") };
     if let Ok(shortcut) = "f1".parse() {
         keys = keys.key_equivalent(shortcut);
     }
@@ -276,7 +287,8 @@ fn open_more(s: &mut State, tx: &mut Tx) {
         Some("never") => s.set_fast_scan(FastScan::Never),
         Some("elevate") => s.elevate(s.tree().map(|t| t.path(ROOT)), None),
         Some("keys") => s.shows_keys = true,
-        _ => {}
+        Some(picked) => finder::view::pick_more(s, picked),
+        None => {}
     });
 }
 
@@ -379,7 +391,7 @@ fn status(s: &State, k: &Kit) -> El {
         bar = bar.child(text(format!("{count} selected, {}", bytes(s.selected_bytes()))).key("selected").font(small).color(k.c.text_base));
     }
     if report.unreadable > 0 {
-        bar = bar.child(muted(format!("{} without access", counted(report.unreadable as u64, "folder"))));
+        bar = bar.child(muted(format!("{} could not be read", counted(report.unreadable as u64, "folder"))));
     }
     bar
 }
@@ -410,57 +422,32 @@ fn scanning(job: &Job, s: &State, k: &Kit) -> El {
 pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
     let Some(tree) = s.tree() else { return };
     let selection = s.selection();
-    let count = selection.len();
-    if count == 0 {
+    if selection.is_empty() {
         return;
     }
-    let several = |one: &str, many: &str| if count == 1 { one.to_owned() } else { many.replace('#', &crate::format::count(count as u64)) };
-    let item = |id: &str, title: String, keys: &str| {
-        let item = PopupItem::new(id, title);
-        match keys.parse() {
-            Ok(shortcut) => item.key_equivalent(shortcut),
-            Err(_) => item,
-        }
-    };
-    let mut menu = PopupMenu::new()
-        .item(item("open", several("Open", "Open # items"), "enter"))
-        .item(item("reveal", format!("Show in {FILE_MANAGER}"), "mod+e"));
-    if let Some(id) = selection.only() {
-        menu = menu.item(PopupItem::new("terminal", "Open terminal here")).separator();
+    let only = selection.only();
+    let extension = only.filter(|&id| !tree.is_dir(id)).and_then(|id| tree.name(id).rsplit_once('.')).map(|(_, extension)| extension.to_lowercase());
+    let mut special = Vec::new();
+    if let Some(id) = only {
         if tree.is_dir(id) {
-            menu = menu.item(PopupItem::new("zoom", "Show only this folder in the map")).item(PopupItem::new("scan", "Scan only this folder"));
-        } else if let Some((_, extension)) = tree.name(id).rsplit_once('.') {
-            menu = menu.item(PopupItem::new("same", format!("Find all .{} files", extension.to_lowercase())));
+            special.extend([Item::new("zoom", "Show only this folder in the map"), Item::new("scan", "Scan only this folder")]);
+        } else if let Some(extension) = &extension {
+            special.push(Item::new("same", format!("Find all .{extension} files")));
         }
         if s.tab != Tab::Folders {
-            menu = menu.item(PopupItem::new("locate", "Show in folder list"));
+            special.push(Item::new("locate", "Show in folder list"));
         }
     }
-    menu = menu.separator().item(item("path", several("Copy path", "Copy # paths"), "mod+c"));
-    if count == 1 && cfg!(not(target_os = "linux")) {
-        menu = menu.item(item("properties", "Properties".to_owned(), "alt+enter"));
-    }
     let can_remove = selection.topmost(tree).into_iter().any(|id| s.can_remove(id));
-    let remove = several(&format!("Move to {BIN}..."), &format!("Move # items to {BIN}..."));
-    menu = menu.separator().item(item("trash", remove, "delete").enabled(can_remove).destructive(true));
-    tx.popup_menu(menu, at, |s: &mut State, picked, tx| match (picked, s.selection().only()) {
-        (Some("open"), _) => s.open_selected(),
-        (Some("reveal"), _) => s.reveal_selected(),
-        (Some("path"), _) => s.copy_paths(tx),
-        (Some("trash"), _) => s.ask_to_remove(),
-        (Some("terminal"), _) => s.open_terminal(),
-        (Some("properties"), _) => s.show_properties(),
-        (Some("zoom"), Some(id)) => s.zoom_to(id),
-        (Some("locate"), Some(id)) => s.reveal(id, tx),
-        (Some("scan"), Some(id)) => {
+    menu::open(s, s.selected_paths(), special, can_remove, at, tx, move |s, picked, tx| match (picked, s.selection().only()) {
+        ("zoom", Some(id)) => s.zoom_to(id),
+        ("locate", Some(id)) => s.reveal(id, tx),
+        ("scan", Some(id)) => {
             if let Some(path) = s.tree().map(|t| t.path(id)) {
                 s.scan_picked(path);
             }
         }
-        (Some("same"), Some(id)) => {
-            let extension = s.tree().and_then(|t| t.name(id).rsplit_once('.').map(|(_, e)| e.to_lowercase()));
-            s.search_for(format!("*.{}", extension.unwrap_or_default()));
-        }
+        ("same", _) => s.search_for(format!("*.{}", extension.as_deref().unwrap_or_default())),
         _ => {}
     });
 }
@@ -468,146 +455,6 @@ pub fn open_item_menu(s: &mut State, at: impl Into<PopupAnchor>, tx: &mut Tx) {
 /// Opens the same menu from the keyboard, below the row it is on.
 pub fn open_menu_at_cursor(s: &mut State, tx: &mut Tx) {
     if let Some(key) = s.cursor_key() {
-        open_item_menu(s, format!("{}/{key}", s.tab.table()), tx);
+        open_item_menu(s, format!("rows/{key}"), tx);
     }
-}
-
-fn speed_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some(choice) = &s.choosing else { return };
-    let drive = choice.root.display().to_string();
-    let drive = drive.trim_end_matches('\\');
-    let line = |line: &'static str| text(line).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let (fast, normal) = if choice.is_declined { ("Try again", ButtonVariant::Contrast) } else { ("Fast scan as administrator", ButtonVariant::default()) };
-    let body = col()
-        .key("speed-body")
-        .gap(10.0)
-        .child(line(if choice.is_declined {
-            "The fast scan did not start, because administrator rights were declined."
-        } else {
-            "The fast scan takes seconds, but Windows allows it only for administrators and will ask you first."
-        }))
-        .child(line("The normal scan opens every folder, which can take minutes and slow other programs down."))
-        .child(
-            Checkbox::new(choice.is_remembered)
-                .label("Remember my choice")
-                .on_toggle(State::toggle_remembered)
-                .build(k)
-                .key(REMEMBER_BOX),
-        )
-        .child(
-            row()
-                .w_full()
-                .pt(6.0)
-                .gap(8.0)
-                .child(spacer())
-                .child(Button::new("Normal scan").variant(normal).on_press(State::scan_normally).build(k).key(NORMAL_BUTTON))
-                .child(
-                    Button::new(fast)
-                        .variant(if choice.is_declined { ButtonVariant::default() } else { ButtonVariant::Contrast })
-                        .on_press(|s: &mut State| s.scan_fast())
-                        .build(k)
-                        .key(FAST_BUTTON),
-                ),
-        );
-    Dialog::new("speed", format!("How should {drive} be scanned?"))
-        .open(true)
-        .width(460.0)
-        .fit()
-        .body_padded(true)
-        .click_outside(true)
-        .on_close(|s: &mut State| s.choosing = None)
-        .child(body)
-        .build(k, layer);
-}
-
-fn keys_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    if !s.shows_keys {
-        return;
-    }
-    let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
-    let keys = [
-        ("Enter, double-click".to_owned(), "Open the file or folder".to_owned()),
-        ("Double-click in the map".to_owned(), "Show only that folder in the map".to_owned()),
-        ("Backspace".to_owned(), "Go one folder up in the map".to_owned()),
-        ("Alt+Left, Alt+Right".to_owned(), "Go back and forward in the map".to_owned()),
-        (format!("{ctrl}+click, Shift+click"), "Select several".to_owned()),
-        (format!("{ctrl}+A"), "Select everything in the folder".to_owned()),
-        ("Left, Right".to_owned(), "Close and open a folder in the list".to_owned()),
-        ("Letters".to_owned(), "Jump to a name".to_owned()),
-        (format!("{ctrl}+F"), "Search all files".to_owned()),
-        (format!("{ctrl}+1 to {ctrl}+5"), "Switch between the tabs".to_owned()),
-        (format!("{ctrl}+C"), "Copy the paths".to_owned()),
-        (format!("{ctrl}+E"), format!("Show in {FILE_MANAGER}")),
-        ("Alt+Enter".to_owned(), "Show the properties".to_owned()),
-        ("Delete".to_owned(), format!("Move to the {BIN}, after asking")),
-        ("F5".to_owned(), "Scan again".to_owned()),
-    ];
-    let body = col().key("keys-body").gap(5.0).children(keys.map(|(key, action)| {
-        row().w_full().child(text(key).w(170.0).font(k.ty.ui).color(k.c.text_base)).child(text(action).font(k.ty.ui).color(k.c.text_muted))
-    }));
-    Dialog::new("keys", "Keys and mouse")
-        .open(true)
-        .width(440.0)
-        .fit()
-        .body_padded(true)
-        .click_outside(true)
-        .on_close(|s: &mut State| s.shows_keys = false)
-        .child(body)
-        .build(k, layer);
-}
-
-fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    const MOST_NAMED: usize = 5;
-    let (Some(confirm), Some(tree)) = (&s.confirming, s.tree()) else { return };
-    let ids = &confirm.ids;
-    let total = bytes(ids.iter().map(|&id| tree.counted(id)).sum());
-    let folders = ids.iter().filter(|&&id| tree.is_dir(id)).count();
-    let files: u64 = ids.iter().map(|&id| u64::from(tree.files(id))).sum();
-    let what = match (ids.as_slice(), folders) {
-        ([_], 0) => "the file".to_owned(),
-        ([_], _) => format!("the folder with {}", counted(files, "file")),
-        (_, 0) => counted(files, "file"),
-        _ => format!("{} with {}", counted(ids.len() as u64, "item"), counted(files, "file")),
-    };
-    let mut paths = col().gap(3.0);
-    for &id in ids.iter().take(MOST_NAMED) {
-        let path = text(tree.path(id).display().to_string()).font(k.ty.ui_medium).color(k.c.text_base);
-        paths = paths.child(if ids.len() == 1 { path.wrap() } else { path.truncate_middle() });
-    }
-    let muted = |line: String| text(line).font(k.ty.ui).color(k.c.text_muted).wrap();
-    if ids.len() > MOST_NAMED {
-        paths = paths.child(muted(format!("and {} more", crate::format::count((ids.len() - MOST_NAMED) as u64))));
-    }
-    let mut body = col().key("confirm-body").gap(10.0).child(paths).child(muted(format!("This moves {what} ({total}) to the {BIN}. The space is free once you empty it.")));
-    let lost = s.lost_with(ids);
-    if lost > 0 {
-        body = body.child(text(format!("This takes every copy of {}.", counted(lost as u64, "file"))).font(k.ty.ui).color(k.c.danger.fg).wrap());
-    }
-    if confirm.staying > 0 {
-        body = body.child(muted(format!("{} must not be deleted and will stay.", counted(confirm.staying as u64, "selected item"))));
-    }
-    let body = body.child(
-        row()
-            .w_full()
-            .pt(6.0)
-            .gap(8.0)
-            .child(spacer())
-            .child(Button::new("Cancel").on_press(State::cancel_removal).build(k).key("confirm-cancel"))
-            .child(
-                Button::new(format!("Move to {BIN}"))
-                    .variant(ButtonVariant::Danger)
-                    .on_press(|s: &mut State| s.confirm_removal())
-                    .build(k)
-                    .key(CONFIRM_BUTTON),
-            ),
-    );
-    Dialog::new("confirm", format!("Move to {BIN}?"))
-        .open(true)
-        .width(480.0)
-        .fit()
-        .body_padded(true)
-        .click_outside(true)
-        .on_close(State::cancel_removal)
-        .child(body)
-        .build(k, layer);
 }

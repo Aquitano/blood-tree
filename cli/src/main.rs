@@ -1,6 +1,8 @@
 //! `bt`: blood-tree on the command line. It has no command that deletes anything.
 
 mod args;
+#[cfg(windows)]
+mod live;
 mod show;
 mod source;
 
@@ -15,6 +17,8 @@ use blood_tree_engine::report::Report;
 use blood_tree_engine::scan::Tree;
 use blood_tree_engine::{snapshot, volumes};
 use clap::Parser;
+#[cfg(windows)]
+use clap::{CommandFactory, error::ErrorKind};
 use jiff::Timestamp;
 
 use args::{Cli, Command, Output};
@@ -23,7 +27,16 @@ use show::Show;
 const WRONG_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(code) = live::help_scanning() {
+        return code;
+    }
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(cli.command, Some(Command::Search { .. } | Command::Index { .. })) && (cli.options.from.is_some() || !cli.options.exclude.is_empty()) {
+        let message = "--from and --exclude are for scans, and the live index is not one. Use bt index --without to leave out folders";
+        Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
+    }
     // Building the pool fails only when it already exists, and nothing has used it yet.
     let _ = rayon::ThreadPoolBuilder::new().num_threads(cli.options.threads).build_global();
     match run(cli) {
@@ -73,6 +86,12 @@ fn run(cli: Cli) -> Result<()> {
             let parsed = Query::parse(&query, SystemTime::now()).map_err(|error| QueryMistake { query: query.clone(), error })?;
             show.find(&open(path.as_deref())?, &query, &parsed)?;
         }
+        #[cfg(windows)]
+        Some(Command::Search { query, sort, descending }) => live::search(&mut show, options, query, sort, descending)?,
+        #[cfg(windows)]
+        Some(Command::Index { status: true, .. }) => live::status(&mut show)?,
+        #[cfg(windows)]
+        Some(Command::Index { drives, without, no_admin, .. }) => live::index(&mut show, drives, without, no_admin)?,
         Some(Command::Types { path }) => show.types(&open(path.as_deref())?)?,
         Some(Command::Dupes { path, by, min_size }) => {
             let report = open(path.as_deref())?;
