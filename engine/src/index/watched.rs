@@ -143,8 +143,9 @@ impl Watched {
             if folders.iter().zip(&trees).any(|(folder, tree)| folder.slot == root && tree.is_none()) {
                 return Err(Lost::Away);
             }
-            let read = folders.into_iter().zip(trees).filter_map(|(folder, tree)| Some((folder, tree?))).collect();
-            let found = self.numbers.compare(&live.read(), &live.excluded, root, read, is_all_known);
+            let read: Vec<(Folder, Tree)> = folders.into_iter().zip(trees).filter_map(|(folder, tree)| Some((folder, tree?))).collect();
+            let within = (!is_all_known).then(|| read.iter().map(|(folder, _)| folder.slot).collect());
+            let found = self.numbers.compare(&live.read(), &live.excluded, root, &read, within.as_ref());
             is_all_known = false;
             live.in_steps(&found.gone, |index, &slot| index.update(slot, &[], 0, 0, Flags::default()));
             // Before anything new can get the number of a folder that went, and with it what was inside.
@@ -161,5 +162,5 @@ fn read(live: &Live, folder: &Folder) -> Option<Tree> {
         let index = live.read();
         index.path(index.item_at(folder.slot)?)
     };
-    folder.read(&path, &live.excluded, || live.is_stopped())
+    folder.read(&path, || live.excluded.scan_options(), || live.is_stopped())
 }

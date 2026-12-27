@@ -56,8 +56,8 @@ impl Update {
 
 impl Folder {
     /// `None` when the folder cannot be read now.
-    pub fn read(&self, path: &str, excluded: &Excluded, is_stopped: impl Fn() -> bool) -> Option<Tree> {
-        let options = if self.is_whole { excluded.scan_options() } else { ScanOptions { threads: 1, is_shallow: true, ..ScanOptions::default() } };
+    pub fn read(&self, path: &str, whole: impl Fn() -> ScanOptions, is_stopped: impl Fn() -> bool) -> Option<Tree> {
+        let options = if self.is_whole { whole() } else { ScanOptions { threads: 1, is_shallow: true, ..ScanOptions::default() } };
         Tree::scan_with(Path::new(path), &ScanOptions { raw: false, ..options }, |_| !is_stopped()).ok()
     }
 }
@@ -67,19 +67,20 @@ impl Folder {
 pub struct Numbers(u32);
 
 impl Numbers {
-    /// Finds what is listed differently than it was read.
-    pub fn compare(&mut self, index: &Index, excluded: &Excluded, root: Slot, read: Vec<(Folder, Tree)>, is_all_known: bool) -> Found {
+    /// Finds what is listed differently than it was read. `within` has every listed folder that was read, or is
+    /// `None` when that is most of them.
+    pub fn compare(&mut self, index: &Index, excluded: &Excluded, root: Slot, read: &[(Folder, Tree)], within: Option<&HashSet<Slot>>) -> Found {
         let mut found = Found::default();
-        let mut entered: HashSet<Slot> = read.iter().map(|(folder, _)| folder.slot).collect();
+        // The folders of which every item was read.
+        let mut complete: HashSet<Slot> = HashSet::new();
         // What is listed, by its folder and name.
-        let known = index.slots[(root >> VOLUME_SHIFT) as usize].pairs(|id| is_all_known || entered.contains(&index.parent_slot(id)), root);
+        let known = index.slots[(root >> VOLUME_SHIFT) as usize].pairs(|id| within.is_none_or(|within| within.contains(&index.parent_slot(id))), root);
         let mut known: HashMap<(Slot, &str), (Slot, ItemId)> = known.into_par_iter().map(|(id, slot)| ((index.parent_slot(id), index.name(id)), (slot, id))).collect();
-        entered.clear();
-        for (Folder { slot, is_whole }, tree) in &read {
+        for (Folder { slot, is_whole }, tree) in read {
             // The numbers of the folders whose contents count.
             let mut slots: Vec<Option<Slot>> = vec![None; tree.ids().len()];
-            slots[ROOT as usize] = (!tree.is_unreadable(ROOT)).then_some(*slot);
-            entered.extend(slots[ROOT as usize]);
+            slots[ROOT as usize] = Some(*slot);
+            complete.extend((!tree.is_unreadable(ROOT)).then_some(*slot));
             for id in tree.ids().skip(1) {
                 let above = tree.parent(id).expect("only the root has no parent");
                 let Some(parent) = slots[above as usize] else { continue };
@@ -107,14 +108,14 @@ impl Numbers {
                     continue;
                 }
                 if *is_whole {
-                    slots[id as usize] = (!tree.is_unreadable(id)).then_some(slot);
-                    entered.extend(slots[id as usize]);
+                    slots[id as usize] = Some(slot);
+                    complete.extend((!tree.is_unreadable(id)).then_some(slot));
                 } else if same.is_none() {
                     found.new.push(Folder { slot, is_whole: true });
                 }
             }
         }
-        known.into_iter().filter(|((parent, _), _)| entered.contains(parent)).for_each(|(_, one)| found.add_gone(index, one));
+        known.into_iter().filter(|((parent, _), _)| complete.contains(parent)).for_each(|(_, one)| found.add_gone(index, one));
         found
     }
 
@@ -131,7 +132,8 @@ impl Numbers {
     }
 }
 
-/// Whether what is in a folder belongs to it, which is not so for a link to another one.
+/// Whether a scan goes into a folder, which it does not for a link to another one. On macOS, listing a folder that
+/// lives in the cloud would fetch it.
 pub fn is_entered(flags: Flags) -> bool {
-    flags.has(Flags::DIR) && !flags.has(Flags::LINK)
+    flags.has(Flags::DIR) && !flags.has(Flags::LINK) && (cfg!(windows) || !flags.has(Flags::OFFLINE))
 }

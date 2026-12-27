@@ -55,8 +55,8 @@ fn ask(request: &Request) -> Result<Answer> {
             let started = std::time::Instant::now();
             live.catch_up_once();
             // The next search starts from here, before the journal forgets. Without the file it only takes longer.
-            if started.elapsed() >= std::time::Duration::from_millis(500) {
-                let _ = live.save();
+            if started.elapsed() >= std::time::Duration::from_millis(500) && !pipe::is_running() {
+                let _ = live.keep();
             }
             pipe::answer(&live, request)
         }
@@ -78,17 +78,15 @@ fn ask(request: &Request) -> Result<Answer> {
         let (index, health) = build(&file, &index::followed_drives(), &Excluded::of_this_user())?;
         return Ok(index.answer(request, &health).map_err(mistake)?);
     }
-    let (mut index, excluded) = index::Index::load(std::fs::File::open(&file)?).with_context(|| cannot_be_used(&file))?;
-    if needs_sizes && index.has_old_sizes() {
-        let drives: Vec<String> = index.volumes.iter().map(|volume| volume.name.clone()).collect();
-        match build(&file, &drives, &excluded) {
-            Ok((index, health)) => return Ok(index.answer(request, &health).map_err(mistake)?),
-            Err(error) => anstream::eprintln!("The disk could not be read again: {error:#}"),
-        }
-    }
-    let (health, count) = index.catch_up(&excluded);
-    if count >= WORTH_KEEPING {
-        // Without it the next search only takes longer.
+    let saved = std::fs::File::open(&file)?;
+    let written = saved.metadata()?.modified()?;
+    let (mut index, excluded) = index::Index::load(saved).with_context(|| cannot_be_used(&file))?;
+    let is_whole = needs_sizes && index.has_old_sizes();
+    let bar = is_whole.then(|| spinner("Reading the disk again for sizes and dates".to_owned()));
+    let (health, count) = index.catch_up(&excluded, is_whole);
+    drop(bar);
+    // Without it the next search only takes longer. Another program may have built a new one in the meantime.
+    if (is_whole || count >= WORTH_KEEPING) && file.metadata()?.modified()? == written {
         let _ = index.keep(&excluded, &file);
     }
     let mut answer = index.answer(request, &health).map_err(mistake)?;

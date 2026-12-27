@@ -390,6 +390,12 @@ impl Live {
         self.save_with(&|_| {})
     }
 
+    /// The same, but fails when another process is just writing the file.
+    pub fn keep(&self) -> io::Result<()> {
+        let _lock = super::build::lock(&self.file).map_err(io::Error::other)?;
+        self.save()
+    }
+
     /// Saving gives items new numbers, which `on_event` hears of.
     pub fn save_with(&self, on_event: &dyn Fn(Event)) -> io::Result<()> {
         let _taking_in = self.taking_in.lock().unwrap_or_else(PoisonError::into_inner);

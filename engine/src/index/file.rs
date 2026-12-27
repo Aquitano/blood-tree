@@ -41,6 +41,8 @@ struct Header {
     volumes: Vec<Volume>,
     #[serde(default)]
     read: Reading,
+    #[serde(default)]
+    inodes: usize,
     items: usize,
     names: u32,
     text: usize,
@@ -60,6 +62,7 @@ impl Index {
         let header = Header {
             volumes: self.volumes.clone(),
             read: self.read,
+            inodes: self.inodes.len(),
             items: self.items.flags.len(),
             names: self.names.count,
             text: self.names.text.len(),
@@ -85,6 +88,8 @@ impl Index {
             write_column(&mut out, &slots.before)?;
             write_column(&mut out, &slots.items)?;
         }
+        write_column(&mut out, &self.inodes.iter().map(|(slot, _)| *slot).collect::<Vec<u32>>())?;
+        write_column(&mut out, &self.inodes.iter().map(|(_, inode)| *inode).collect::<Vec<u64>>())?;
         out.flush()
     }
 
@@ -129,6 +134,7 @@ impl Index {
             let slots = Slots { used: read_column(input, words)?, before: read_column(input, groups)?, items: read_column(input, items)?, added: HashMap::new() };
             index.slots.push(slots);
         }
+        index.inodes = read_column::<u32>(input, header.inodes)?.into_iter().zip(read_column::<u64>(input, header.inodes)?).collect();
         index.second_names = header.second_names.into_iter().collect();
         Ok((index, header.excluded))
     }

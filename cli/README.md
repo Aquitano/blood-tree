@@ -127,12 +127,15 @@ window, it reads the saved index and catches it up once. If no saved index
 exists, run `bt index`.
 
 On Linux and macOS the first `bt search` builds the index itself. Nothing runs in
-the background. Instead, every search asks all folders for their date and reads
-the changed ones again, so names are always up to date. A file that is written in
-place does not change the date of its folder. The rows that are shown get the
-size and date the file has now. A search or an order that depends on them reads
-the whole disk again when the last time is over a minute ago, or longer if the
-disk is slow to read. The size of a folder can be as old as that.
+the background. Instead, every search asks all listed folders for their date and
+reads the changed ones again, so it finds every file by its current name. Drives
+that were connected after the index was built need a new `bt index`.
+
+A file that is written in place does not change the date of its folder. The files
+that are shown get the size and date they have now. A search or an order that
+depends on sizes, dates or attributes reads the whole disk again when the last
+time is over a minute ago, or longer if the disk is slow to read. In between, it
+tells how old they can be. The size of a folder can always be as old as that.
 
 ```text
 bt search "ext:rs" --sort path --descending

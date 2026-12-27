@@ -179,6 +179,8 @@ fn next_numbering() -> u64 {
 pub struct Index {
     pub volumes: Vec<Volume>,
     read: Reading,
+    /// On Linux and macOS, which folder of the file system each listed one is, in the order of the slots.
+    inodes: Vec<(Slot, u64)>,
     names: Names,
     /// The first item with each name, and the number of items at the end.
     first: Vec<ItemId>,
