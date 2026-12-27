@@ -295,20 +295,23 @@ impl Finder {
         }
     }
 
-    fn renumber(&mut self, from: u64, to: u64, new_ids: &[ItemId]) {
+    /// Returns whether rows went, because a click on a list that still shows them would pick others.
+    fn renumber(&mut self, from: u64, to: u64, new_ids: &[ItemId]) -> bool {
         if from != self.numbering {
-            return;
+            return false;
         }
         let now = |id: ItemId| new_ids.get(id as usize).copied().filter(|&id| id != ItemId::MAX);
         let count = self.ids.len();
         self.ids = self.ids.iter().filter_map(|&id| now(id)).collect();
         self.selection.renumber(now);
         self.numbering = to;
-        if self.ids.len() < count {
+        let has_fewer = self.ids.len() < count;
+        if has_fewer {
             self.total -= count - self.ids.len();
             self.drawn.borrow_mut().clear();
             self.keep_listed_selected();
         }
+        has_fewer
     }
 
     /// Takes in what the threads have to say. Returns whether anything visible changed.
@@ -351,7 +354,7 @@ impl Finder {
                 }
                 Message::Changed => self.is_stale = true,
                 Message::Outdated => self.rebuild(),
-                Message::Renumbered { from, to, new_ids } => self.renumber(from, to, &new_ids),
+                Message::Renumbered { from, to, new_ids } => changed |= self.renumber(from, to, &new_ids),
                 Message::Unsaved(error) => self.error = Some(format!("The index could not be saved, so the next start has to read the drives again. {error}")),
             }
         }
@@ -559,7 +562,6 @@ impl State {
             return;
         }
         if is_open && matches!(self.finder.status, Status::Elsewhere) {
-            self.finder.status = Status::Missing;
             self.finder.start();
         }
         if is_open && self.finder.is_open && self.finder.shared.is_shown.load(Ordering::Relaxed) {
@@ -724,7 +726,7 @@ mod tests {
         // As when the index is written while a file goes.
         let gone = state.finder.ids[0];
         let (from, new_ids) = (state.finder.numbering, (0..=state.finder.ids.iter().copied().max().unwrap()).map(|id| if id == gone { ItemId::MAX } else { id }).collect::<Vec<_>>());
-        state.finder.renumber(from, from, &new_ids);
+        assert!(state.finder.renumber(from, from, &new_ids));
         state.finder.select_all();
         assert_eq!((state.finder.total, state.finder.selected_paths().len()), (4, 4));
 

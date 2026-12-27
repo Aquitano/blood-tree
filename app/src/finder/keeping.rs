@@ -102,6 +102,7 @@ impl Finder {
             self.status = Status::Elsewhere;
             return false;
         }
+        self.status = Status::Missing;
         if let Some(file) = index::default_file().filter(|file| file.exists()) {
             self.status = Status::Loading;
             let (send, shared) = (self.sender(), self.shared.clone());
