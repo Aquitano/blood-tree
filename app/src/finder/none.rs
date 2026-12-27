@@ -56,6 +56,8 @@ impl State {
 
     pub fn ask_to_remove_found(&mut self) {}
 
+    pub fn warm_up_menu(&self, _: PathBuf) {}
+
     pub fn close_window(&mut self) -> bool {
         true
     }

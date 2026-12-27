@@ -81,8 +81,9 @@ pub fn show(paths: Vec<PathBuf>, groups: Vec<Vec<Item>>, at: (f32, f32), on_pick
     IS_OPEN.set(false);
 }
 
-/// Loads what other programs add to the menu, which takes up to seconds the first time. Later calls do nothing.
-pub fn warm_up(path: PathBuf) {
+/// Loads what other programs add to the menus of files and folders, which takes up to seconds the first time.
+/// Later calls do nothing.
+pub fn warm_up(file: PathBuf) {
     static IS_WARM: AtomicBool = AtomicBool::new(false);
     if IS_WARM.swap(true, Relaxed) {
         return;
@@ -90,9 +91,13 @@ pub fn warm_up(path: PathBuf) {
     // SAFETY: the menu stays on the thread that made it. COM is never left, because that would unload everything again.
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let (Ok(explorer), Ok(list)) = (menu_of(&[path]), CreatePopupMenu()) {
-            let list = OwnedMenu(list);
-            let _ = explorer.QueryContextMenu(list.0, 0, 1, OWN - 1, CMF_ITEMMENU);
+        // Files and folders have different programs in their menus.
+        let folder = file.parent().map(Path::to_owned);
+        for path in once(file).chain(folder) {
+            if let (Ok(explorer), Ok(list)) = (menu_of(&[path]), CreatePopupMenu()) {
+                let list = OwnedMenu(list);
+                let _ = explorer.QueryContextMenu(list.0, 0, 1, OWN - 1, CMF_ITEMMENU);
+            }
         }
     });
 }
