@@ -91,6 +91,8 @@ pub struct Finder {
     pub status: Status,
     shared: Arc<Shared>,
     app: Option<AppHandle<State>>,
+    /// The program is closing, so it cannot show its window to another start of it.
+    is_ending: bool,
     waker: Option<Waker>,
     messages: (Sender<Message>, Receiver<Message>),
     pub setup: Option<Setup>,
@@ -133,6 +135,7 @@ impl Finder {
             status: Status::Missing,
             shared: Arc::default(),
             app: None,
+            is_ending: false,
             waker: None,
             messages: mpsc::channel(),
             setup: None,
@@ -161,6 +164,12 @@ impl Finder {
 
     pub fn app(&self) -> Option<AppHandle<State>> {
         self.app.clone()
+    }
+
+    /// Ends the program.
+    fn quit(&mut self) {
+        self.is_ending = true;
+        self.app.iter().for_each(AppHandle::quit);
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
@@ -316,8 +325,8 @@ impl Finder {
                 Message::Loaded(Err(error)) => {
                     self.status = Status::Missing;
                     // Without an index there is nothing to wait with in the tray. A window may just not be there yet.
-                    if let Some(app) = self.app.as_ref().filter(|app| program::is_background() && !app.is_visible()) {
-                        app.quit();
+                    if program::is_background() && self.app.as_ref().is_some_and(|app| !app.is_visible()) {
+                        self.quit();
                     }
                     self.open_setup();
                     if let Some(setup) = &mut self.setup {
@@ -543,7 +552,7 @@ impl State {
 
     /// Goes to the search page, or back to what uses the space.
     pub fn open_finder(&mut self, is_open: bool) {
-        if is_open && self.finder.status == Status::Elsewhere && pipe::show() {
+        if is_open && self.finder.status == Status::Elsewhere && pipe::show_or_wait() {
             return;
         }
         if is_open && matches!(self.finder.status, Status::Elsewhere) {

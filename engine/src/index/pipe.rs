@@ -153,8 +153,8 @@ pub fn answer(live: &Live, request: &Request) -> Result<Answer, QueryError> {
 }
 
 /// Answers `bt` for as long as this process runs. Fails when another process already does. `live` gives
-/// the index to search, if there is one yet, and `on_show` brings the window to the front.
-pub fn serve(live: impl Fn() -> Option<Arc<Live>> + Clone + Send + 'static, on_show: impl Fn() + Clone + Send + 'static) -> io::Result<()> {
+/// the index to search, if there is one yet, and `on_show` brings the window to the front, unless it is about to end.
+pub fn serve(live: impl Fn() -> Option<Arc<Live>> + Clone + Send + 'static, on_show: impl Fn() -> bool + Clone + Send + 'static) -> io::Result<()> {
     let name = search_pipe();
     let mut next = create(&name, true, PIPE_WAIT)?;
     std::thread::spawn(move || {
@@ -176,8 +176,7 @@ pub fn serve(live: impl Fn() -> Option<Arc<Live>> + Clone + Send + 'static, on_s
                         write_line(&mut out, &answer(&live, &request).map_err(|error| (error.range, error.message))).ok()
                     }
                     Message::Show => {
-                        on_show();
-                        write_line(&mut out, &true).ok()
+                        write_line(&mut out, &on_show()).ok()
                     }
                 }
             });
@@ -197,8 +196,23 @@ pub fn is_running() -> bool {
     open(&search_pipe()).is_ok()
 }
 
-/// Brings the running window to the front. Returns whether there is one.
-pub fn show() -> bool {
+/// Brings the running window to the front, or waits for the end of a program that is just closing.
+/// Returns whether there is a window.
+pub fn show_or_wait() -> bool {
+    // It may still have to write its index.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if show() {
+            return true;
+        }
+        if !is_running() || Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn show() -> bool {
     let Ok(pipe) = open(&search_pipe()) else { return false };
     let mut owner = 0;
     // SAFETY: the handle belongs to `pipe`, `owner` is a valid out-parameter, and the second call only

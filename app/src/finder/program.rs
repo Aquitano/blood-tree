@@ -23,7 +23,7 @@ pub fn is_done() -> bool {
     if is_background() {
         return !index::default_file().is_some_and(|file| file.exists());
     }
-    !is_guest() && pipe::show()
+    !is_guest() && pipe::show_or_wait()
 }
 
 pub fn is_background() -> bool {
@@ -48,7 +48,18 @@ pub fn attach(app: App<State>, state: &mut State) -> App<State> {
 
 impl State {
     pub fn start_finder(&mut self) {
-        if !is_guest() && self.finder.start() && self.settings.starts_with_search && !is_background() {
+        if is_guest() {
+            return;
+        }
+        if !self.finder.start() {
+            // Another start of the program was faster.
+            if pipe::show_or_wait() {
+                self.finder.quit();
+            } else {
+                self.finder.start();
+            }
+        }
+        if self.settings.starts_with_search && !is_background() && self.finder.status != Status::Elsewhere {
             self.open_finder(true);
         }
     }
@@ -70,7 +81,8 @@ impl State {
         self.finder.hide();
         // A scan can take more memory than the index, and nobody looks at it anymore.
         self.forget_scan();
-        !(self.settings.keeps_in_tray && self.finder.tray.is_some())
+        self.finder.is_ending = !(self.settings.keeps_in_tray && self.finder.tray.is_some());
+        self.finder.is_ending
     }
 
     /// Keeps the program in the tray when its window closes, or no longer.
@@ -89,7 +101,7 @@ impl State {
         };
         let tray = Tray::new(TraySpec::new("blood-tree", "blood-tree", icon).tooltip("blood-tree").menu(menu), move |event| match event {
             TrayEvent::Activate { .. } => show(&app, true),
-            TrayEvent::Menu(id) if id == "quit" => app.quit(),
+            TrayEvent::Menu(id) if id == "quit" => app.update(|s, _| s.finder.quit()),
             TrayEvent::Menu(id) => show(&app, id == "search"),
             _ => {}
         });

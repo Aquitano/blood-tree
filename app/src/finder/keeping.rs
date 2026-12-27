@@ -1,7 +1,7 @@
 //! Builds the index, keeps it up to date in the background, and answers for it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use blood_tree_engine::index::pipe::{self, HelperError};
@@ -83,10 +83,19 @@ impl Finder {
     pub fn start(&mut self) -> bool {
         let (shared, app) = (self.shared.clone(), self.app.clone());
         let on_show = move || {
-            if let Some(app) = &app {
-                app.update(|s, tx| s.show_window(tx));
-                app.open();
-            }
+            const PATIENCE: Duration = Duration::from_secs(2);
+            let Some(app) = &app else { return false };
+            let (answer, is_shown) = mpsc::channel();
+            let open = app.clone();
+            app.update(move |s, tx| {
+                if !s.finder.is_ending {
+                    s.show_window(tx);
+                    open.open();
+                    let _ = answer.send(true);
+                }
+            });
+            // No answer comes from a program that is closing.
+            is_shown.recv_timeout(PATIENCE).unwrap_or(false)
         };
         if pipe::serve(move || shared.live(), on_show).is_err() {
             self.status = Status::Elsewhere;
@@ -173,6 +182,7 @@ impl Finder {
 
     /// Stops following and keeps what is known for the next start.
     pub fn finish(&mut self) {
+        self.is_ending = true;
         self.cancel_building();
         self.tray = None;
         self.stop.store(true, Ordering::Relaxed);
