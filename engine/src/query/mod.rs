@@ -164,6 +164,11 @@ impl Query {
     }
 
     pub fn parse_for(dialect: Dialect, text: &str, now: SystemTime) -> Result<Query, QueryError> {
+        // Far more wildcards than this would not fit into a regular expression.
+        const LONGEST: usize = 4000;
+        if text.len() > LONGEST {
+            return Err(QueryError { range: 0..0, message: format!("This search is too long. Use up to {LONGEST} characters") });
+        }
         let zone = TimeZone::system();
         let now = Timestamp::try_from(now).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(zone.clone());
         let mut expr = parse::expression(text, &now, dialect)?;
@@ -420,6 +425,19 @@ mod tests {
         let matches = r.search(&Query::parse("dance", now()).unwrap(), 1);
         assert_eq!((matches.ids.len(), matches.total), (1, 2));
         assert_eq!(r.search(&Query::parse("song|dance", now()).unwrap(), 9).bytes, 8192 + 4096);
+    }
+
+    #[test]
+    fn the_longest_searches_work_and_longer_ones_are_a_mistake() {
+        for part in ["?", "*a", "*ü", "?*", "\\*", "*\\?", "a|", "日*"] {
+            for dialect in [Dialect::Scan, Dialect::Live] {
+                for before in ["", "case:", "path:", "diacritics:path:", "child:"] {
+                    let parse = |length: usize| Query::parse_for(dialect, &format!("{before}{}", part.repeat((length - before.len()) / part.len())), now());
+                    assert!(parse(4000).is_ok() || before == "child:" && dialect == Dialect::Scan, "{before}{part}");
+                    assert!(parse(5000).is_err());
+                }
+            }
+        }
     }
 
     #[test]
