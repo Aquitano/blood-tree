@@ -8,8 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
@@ -20,11 +19,13 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use super::build::{default_file, scan};
-use super::live::{Health, Live};
-use super::{Excluded, Index, Order};
-use crate::elevation::{self, ElevationError};
-use crate::query::{Dialect, Query, QueryError};
-use crate::scan::{Flags, Progress};
+use super::live::Live;
+pub use super::answer::{Answer, Request, Row};
+pub use super::build::HelperError;
+use super::{Excluded, Index};
+use crate::elevation;
+use crate::query::QueryError;
+use crate::scan::Progress;
 
 /// The argument that makes a program of ours hand over a scan. The name of the pipe follows it.
 pub const HELPER_FLAG: &str = "--index-helper";
@@ -99,13 +100,6 @@ fn write_line(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
 
 // Searching
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Request {
-    pub query: String,
-    pub order: Order,
-    pub limit: usize,
-}
-
 #[derive(Serialize, Deserialize)]
 enum Message {
     Search(Request),
@@ -113,44 +107,10 @@ enum Message {
     Show,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct Row {
-    pub path: String,
-    pub size: u64,
-    pub modified: u32,
-    pub flags: u16,
-}
-
-impl Row {
-    pub fn flags(&self) -> Flags {
-        Flags(self.flags)
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Answer {
-    pub total: usize,
-    pub rows: Vec<Row>,
-    /// Every drive with how it is doing.
-    pub drives: Vec<(String, Health)>,
-    /// How long the search itself took, in milliseconds.
-    pub took: f64,
-}
-
 /// Answers a request from an index in this process.
 pub fn answer(live: &Live, request: &Request) -> Result<Answer, QueryError> {
-    let query = Query::parse_for(Dialect::Live, &request.query, SystemTime::now())?;
     let health = live.health();
-    let index = live.read();
-    let started = Instant::now();
-    let found = index.search(&query, request.order, request.limit, &AtomicBool::new(false));
-    let took = started.elapsed().as_secs_f64() * 1e3;
-    let row = |&id: &u32| {
-        let info = index.info(id);
-        Row { path: index.path(id), size: info.size, modified: info.modified, flags: info.flags.0 }
-    };
-    let drives = index.volumes.iter().map(|v| v.name.clone()).zip(health).collect();
-    Ok(Answer { total: found.total, rows: found.ids.iter().map(row).collect(), drives, took })
+    live.read().answer(request, &health)
 }
 
 /// Answers `bt` for as long as this process runs. Fails when another process already does. `live` gives
@@ -236,22 +196,6 @@ fn send<T: for<'a> Deserialize<'a>>(pipe: &File, message: &Message) -> Option<T>
 
 // Scanning with administrator rights
 
-#[derive(Debug, thiserror::Error)]
-pub enum HelperError {
-    #[error(transparent)]
-    Elevation(#[from] ElevationError),
-    #[error("the scan was cancelled")]
-    Cancelled,
-    #[error("{0}")]
-    Failed(String),
-}
-
-impl From<io::Error> for HelperError {
-    fn from(error: io::Error) -> Self {
-        HelperError::Failed(format!("the scan with administrator rights ended early: {error}"))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct Task {
     drives: Vec<String>,
@@ -319,6 +263,8 @@ pub fn run_helper(pipe: &str) -> io::Result<()> {
 mod tests {
     use super::super::{Source, Volume};
     use super::*;
+    use crate::index::Order;
+    use crate::scan::Flags;
     use crate::import::sample_tree;
 
     #[test]

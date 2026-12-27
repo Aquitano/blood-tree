@@ -3,7 +3,7 @@
 //! Items are numbered in the order of their names, so whatever a search finds is already sorted. What
 //! came since the index was built has its own small part behind that, until [`Index::settle`] sorts it in.
 
-#[cfg(windows)]
+mod answer;
 mod build;
 mod change;
 mod excluded;
@@ -25,6 +25,7 @@ mod watched;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,10 +36,12 @@ use folders::Folders;
 use names::{NameId, Names, compare};
 pub use excluded::Excluded;
 pub use file::FileError;
+pub use answer::{Answer, Health, Request, Row};
+pub use build::{HelperError, default_file, followed_drives, read_drives};
 #[cfg(windows)]
-pub use build::{create, default_file, followed_drives};
+pub use build::create;
 #[cfg(windows)]
-pub use live::{Event, Health, Live};
+pub use live::{Event, Live};
 pub use search::{Found, Order, SortBy};
 use slots::Slots;
 
@@ -57,7 +60,8 @@ const GONE: Flags = Flags(1 << 15);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Volume {
-    /// `C:`, which is also the name of its first item.
+    /// The path of its root without the separator at the end, such as `C:`, which is also the name of its first item.
+    /// So the root of Linux and macOS has an empty one.
     pub name: String,
     /// The file system's change journal and how far it has been read, or 0 where there is none.
     pub journal: u64,
@@ -65,6 +69,16 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// The name to show.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() { MAIN_SEPARATOR_STR } else { &self.name }
+    }
+
+    /// The number of its root folder, which NTFS gives and we count from 0.
+    fn root_number(&self) -> u32 {
+        if self.has_journal() { 5 } else { 0 }
+    }
+
     pub fn has_journal(&self) -> bool {
         self.journal != 0
     }
@@ -307,20 +321,20 @@ impl Index {
         let mut parts: Vec<&str> = self.ancestors(id).map(|up| self.name(up)).collect();
         if parts.len() == 1 {
             // `C:` alone would mean the current folder on that drive.
-            return format!("{}\\", parts[0]);
+            return format!("{}{MAIN_SEPARATOR}", parts[0]);
         }
         parts.reverse();
-        parts.join("\\")
+        parts.join(MAIN_SEPARATOR_STR)
     }
 
     pub fn path(&self, id: ItemId) -> String {
         let mut path = self.folder(id);
-        if !path.is_empty() && !path.ends_with('\\') {
-            path.push('\\');
+        if !path.is_empty() && !path.ends_with(MAIN_SEPARATOR) {
+            path.push(MAIN_SEPARATOR);
         }
         path.push_str(self.name(id));
         if self.parent_slot(id) == NO_SLOT {
-            path.push('\\');
+            path.push(MAIN_SEPARATOR);
         }
         path
     }
@@ -385,17 +399,21 @@ mod tests {
         Index::new(vec![Source { volume, tree: sample_tree(rows) }], |tree, id| tree.name(id) == excluded)
     }
 
+    fn as_on_windows(index: &Index, id: ItemId) -> String {
+        index.path(id).replace(MAIN_SEPARATOR, "\\")
+    }
+
     /// Every item as the disk would show it, in the index's order.
     fn listed(index: &Index) -> Vec<(String, u64)> {
         let mut ids: Vec<ItemId> = index.all_ids().filter(|&id| !index.is_gone(id)).collect();
         let recent = ids.partition_point(|&id| id < index.sorted_len());
         index.sort_recent(&mut ids[recent..]);
         assert_eq!(ids.len(), index.len());
-        ids.iter().map(|&id| (index.path(id), index.info(id).size)).collect()
+        ids.iter().map(|&id| (as_on_windows(index, id), index.info(id).size)).collect()
     }
 
     fn slot(index: &Index, path: &str) -> Slot {
-        let id = index.all_ids().find(|&id| !index.is_gone(id) && index.path(id) == path).unwrap();
+        let id = index.all_ids().find(|&id| !index.is_gone(id) && as_on_windows(index, id) == path).unwrap();
         (0..1000).find(|&slot| index.items_at(slot).contains(&id)).unwrap()
     }
 

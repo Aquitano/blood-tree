@@ -1,6 +1,6 @@
 //! What the live index leaves out.
 
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,11 +28,11 @@ impl Excluded {
         }
         let mut above = None;
         let mut folder = Some(folder);
-        self.folders.iter().any(|excluded| match excluded.trim_end_matches('\\').rsplit_once('\\') {
+        self.folders.iter().any(|excluded| match excluded.trim_end_matches(MAIN_SEPARATOR).rsplit_once(MAIN_SEPARATOR) {
             None => excluded.eq_ignore_ascii_case(name),
             Some((path, last)) if last.eq_ignore_ascii_case(name) => {
                 let above = above.get_or_insert_with(|| folder.take().map(|folder| folder()).unwrap_or_default());
-                above.trim_end_matches('\\').eq_ignore_ascii_case(path)
+                above.trim_end_matches(MAIN_SEPARATOR).eq_ignore_ascii_case(path)
             }
             Some(_) => false,
         })
@@ -40,7 +40,7 @@ impl Excluded {
 
     /// The folders that are named by their path, which a scan need not even open.
     pub fn paths(&self) -> Vec<PathBuf> {
-        self.folders.iter().filter(|folder| folder.contains('\\')).map(PathBuf::from).collect()
+        self.folders.iter().filter(|folder| folder.contains(MAIN_SEPARATOR)).map(PathBuf::from).collect()
     }
 
     /// What this user leaves out in Everything, or else only what belongs to the system.
@@ -72,6 +72,7 @@ impl Excluded {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn takes_over_what_everything_leaves_out() {
         let dir = tempfile::tempdir().unwrap();

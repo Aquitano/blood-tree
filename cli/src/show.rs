@@ -203,8 +203,7 @@ impl<'a, W: Write> Show<'a, W> {
         writeln!(self.out, "\n{} using {} on disk", count(matches.total as u64, "match"), self.size(matches.bytes).bold())
     }
 
-    #[cfg(windows)]
-    pub fn found(&mut self, query: &str, answer: &blood_tree_engine::index::pipe::Answer) -> io::Result<()> {
+    pub fn found(&mut self, query: &str, answer: &blood_tree_engine::index::Answer) -> io::Result<()> {
         use blood_tree_engine::export::{ItemType, flag_names};
         use blood_tree_engine::scan::Flags;
 
@@ -215,7 +214,7 @@ impl<'a, W: Write> Show<'a, W> {
                 (_, true) => ItemType::Folder,
                 _ => ItemType::File,
             };
-            let item = |row: &blood_tree_engine::index::pipe::Row| {
+            let item = |row: &blood_tree_engine::index::Row| {
                 json!({ "path": row.path, "type": kind(row.flags()), "size": row.size, "modified": modified(row.modified), "flags": flag_names(row.flags()) })
             };
             let items: Vec<Value> = answer.rows.iter().map(item).collect();
@@ -226,7 +225,7 @@ impl<'a, W: Write> Show<'a, W> {
         }
         for row in &answer.rows {
             let date = modified(row.modified).map_or_else(String::new, |t| t.to_zoned(jiff::tz::TimeZone::system()).date().to_string());
-            let path = if row.flags().has(Flags::DIR) { with_separator(&row.path, "\\") } else { row.path.clone() };
+            let path = if row.flags().has(Flags::DIR) { with_separator(&row.path, std::path::MAIN_SEPARATOR_STR) } else { row.path.clone() };
             writeln!(self.out, "{:>11}  {:<10}  {}", self.size(row.size), date.dimmed(), plain(&path))?;
         }
         self.omitted(answer.total - answer.rows.len(), "matches")?;
@@ -236,8 +235,7 @@ impl<'a, W: Write> Show<'a, W> {
         Ok(())
     }
 
-    #[cfg(windows)]
-    pub fn index_state(&mut self, answer: &blood_tree_engine::index::pipe::Answer) -> io::Result<()> {
+    pub fn index_state(&mut self, answer: &blood_tree_engine::index::Answer) -> io::Result<()> {
         if self.options.json {
             return self.json(&json!({ "items": answer.total, "drives": drives(answer) }));
         }
@@ -464,8 +462,7 @@ fn count(number: u64, noun: &str) -> String {
     format!("{} {noun}{ending}", HumanCount(number))
 }
 
-#[cfg(windows)]
-fn drives(answer: &blood_tree_engine::index::pipe::Answer) -> Vec<Value> {
+fn drives(answer: &blood_tree_engine::index::Answer) -> Vec<Value> {
     answer.drives.iter().map(|(drive, health)| json!({ "drive": drive, "state": health })).collect()
 }
 

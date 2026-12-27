@@ -57,3 +57,27 @@ fn failures_have_their_own_exit_codes() {
     assert_eq!(bt(dir.path(), &["export", "data", "-o", "keep.csv"]).status.code(), Some(1));
     assert_eq!(fs::read_to_string(dir.path().join("keep.csv")).unwrap(), "mine");
 }
+
+/// On Windows the index is the one of the whole user, which a window may be using.
+#[cfg(unix)]
+#[test]
+fn a_saved_index_answers_without_reading_the_disk_again() {
+    let dir = sample();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bt")).current_dir(dir.path()).env("BLOOD_TREE_INDEX", dir.path().join("live.index")).args(args).output().unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let none = run(&["search", "holiday"]);
+    assert!(none.0 == Some(1) && none.2.contains("Run bt index"), "{none:?}");
+
+    let built = run(&["index", "data", "--json"]);
+    assert_eq!(built.0, Some(0), "{built:?}");
+    let state: Value = serde_json::from_str(&built.1).unwrap();
+    assert_eq!((&state["items"], &state["drives"][0]["state"]), (&5.into(), &"saved".into()));
+
+    fs::remove_file(dir.path().join("data/films/holiday.mp4")).unwrap();
+    let found: Value = serde_json::from_str(&run(&["search", "films/ size:>100k", "--json"]).1).unwrap();
+    let path = dir.path().canonicalize().unwrap().join("data/films/holiday.mp4");
+    assert_eq!((&found["total"], found["items"][0]["path"].as_str()), (&1.into(), path.to_str()));
+    assert_eq!(run(&["search", "size:nonsense"]).0, Some(2));
+}
