@@ -451,7 +451,8 @@ impl Index {
     }
 }
 
-#[cfg(test)]
+// Queries take the separator of the system they run on, and the live index has paths of Windows.
+#[cfg(all(test, windows))]
 mod tests {
     use std::time::SystemTime;
 

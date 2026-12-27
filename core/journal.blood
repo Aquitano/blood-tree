@@ -62,6 +62,7 @@ pub struct Look {
 pub struct LinkAt { pub parent: u32, pub name_len: u32 }
 
 /// Opens the volume that holds the folder `root` and returns 0 when that fails.
+@target(os: "windows")
 @export("bt_journal_open")
 pub fn c_journal_open(root: [u8]) -> u64 {
     let path = std.text.from_utf8_lossy(root)
@@ -71,12 +72,14 @@ pub fn c_journal_open(root: [u8]) -> u64 {
     }
 }
 
+@target(os: "windows")
 @export("bt_journal_close")
 pub fn c_journal_close(handle: u64) {
     provide { Kernel } { let _ = Kernel.close(handle) }
 }
 
 /// Where the journal ends now. Returns 0 when the volume keeps none.
+@target(os: "windows")
 @export("bt_journal_end")
 pub fn c_journal_end(handle: u64, mut out: Position) -> i32 {
     provide { Kernel } {
@@ -90,6 +93,7 @@ pub fn c_journal_end(handle: u64, mut out: Position) -> i32 {
 
 /// Fills `out` with changes from `at` on and moves `at` behind them. Returns how many there are, -1 when
 /// the volume does not answer, or -2 when the changes since `at` are lost.
+@target(os: "windows")
 @export("bt_journal_read")
 pub fn c_journal_read(handle: u64, mut at: Position, mut out: [Change]) -> i32 {
     provide { Kernel } { read_journal(handle, mut at, mut out) }
@@ -147,6 +151,7 @@ priv fn parse_changes(data: [u8], mut out: [Change]) -> u64 {
 
 /// Finds out what `file` is now. Writes its links to `links` and their names one after the other to `names`.
 /// Returns 1, or 2 when there are more names than fit, or 0 when the file is gone, or -1 when Windows does not say.
+@target(os: "windows")
 @export("bt_journal_look")
 pub fn c_journal_look(volume: u64, file: u64, mut out: Look, mut links: [LinkAt], mut names: [u8]) -> i32 {
     provide { Kernel } {
