@@ -10,7 +10,18 @@ dir = "core"
 run = "blood test"
 
 [tasks."test:rust"]
-run = "cargo test --release"
+run = "cargo test --locked --workspace"
+
+[tasks.lint]
+description = "Look for mistakes the way CI does"
+depends = ["lint:core", "lint:rust"]
+
+[tasks."lint:core"]
+dir = "core"
+run = ["blood check", "blood lint"]
+
+[tasks."lint:rust"]
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
 [tasks.run]
 description = "Open the desktop app"
