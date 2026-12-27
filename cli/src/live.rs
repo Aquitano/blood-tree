@@ -75,8 +75,12 @@ fn ask(request: &Request) -> Result<Answer> {
     let file = file()?;
     if !file.exists() {
         anstream::eprintln!("The first search reads the disk once. Later ones only read what changed.");
-        let (index, health) = build(&file, &index::followed_drives(), &Excluded::of_this_user())?;
-        return Ok(index.answer(request, &health).map_err(mistake)?);
+        let excluded = Excluded::of_this_user();
+        let mut index = read(&file, &index::followed_drives(), &excluded, true)?;
+        if let Err(error) = index.keep(&excluded, &file) {
+            anstream::eprintln!("The index could not be saved, so the next search reads the disk again: {error}");
+        }
+        return Ok(index.answer(request, &vec![Health::Live; index.volumes.len()]).map_err(mistake)?);
     }
     let saved = std::fs::File::open(&file)?;
     let written = saved.metadata()?.modified()?;
@@ -96,15 +100,6 @@ fn ask(request: &Request) -> Result<Answer> {
         anstream::eprintln!("Files that were written in place since {} ago can have another size or date. bt index reads all of them again.", indicatif::HumanDuration(index.age_of_sizes()));
     }
     Ok(answer)
-}
-
-/// Reads the drives and keeps the index.
-#[cfg(not(windows))]
-fn build(file: &std::path::Path, drives: &[String], excluded: &Excluded) -> Result<(index::Index, Vec<Health>)> {
-    let mut index = read(file, drives, excluded, true)?;
-    index.keep(excluded, file)?;
-    let health = vec![Health::Live; index.volumes.len()];
-    Ok((index, health))
 }
 
 fn read(file: &std::path::Path, drives: &[String], excluded: &Excluded, no_admin: bool) -> Result<index::Index> {
@@ -172,9 +167,9 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     }
     #[cfg(not(windows))]
     {
-        let _ = no_admin;
-        let (index, health) = build(&file, &drives, &excluded)?;
-        show.index_state(&index.answer(&everything(), &health)?)?;
+        let mut index = read(&file, &drives, &excluded, no_admin)?;
+        index.keep(&excluded, &file)?;
+        show.index_state(&index.answer(&everything(), &vec![Health::Live; index.volumes.len()])?)?;
     }
     if !excluded.folders.is_empty() {
         anstream::eprintln!("Left out: {}", excluded.folders.join(", "));

@@ -131,11 +131,11 @@ the background. Instead, every search asks all listed folders for their date and
 reads the changed ones again, so it finds every file by its current name. Drives
 that were connected after the index was built need a new `bt index`.
 
-A file that is written in place does not change the date of its folder. The files
-that are shown get the size and date they have now. A search or an order that
-depends on sizes, dates or attributes reads the whole disk again when the last
-time is over a minute ago, or longer if the disk is slow to read. In between, it
-tells how old they can be. The size of a folder can always be as old as that.
+A file that is written in place does not change the date of its folder. A search
+by name or path still shows the size and date the files have now. A search or an
+order that depends on sizes, dates or attributes uses those of the last time the
+whole disk was read. It reads the disk again when that is over a minute ago, or
+longer if the disk is slow to read. The size of a folder can always be that old.
 
 ```text
 bt search "ext:rs" --sort path --descending

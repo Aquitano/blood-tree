@@ -38,6 +38,7 @@ impl Request {
 }
 
 /// What the kernel says about a listed folder.
+#[derive(PartialEq)]
 struct Seen {
     device: u64,
     inode: u64,
@@ -95,34 +96,43 @@ impl Index {
         let (paths, folders) = (self.folder_paths(), self.folders());
         let volumes: HashSet<String> = self.volumes.iter().map(|v| format!("{}/", v.name)).collect();
         let look = |(place, path): (usize, &String)| {
-            let id = self.item_at(folders.slot_at(place as u32))?;
+            // Whether it could not be asked for its date.
+            const CLOSED: bool = true;
+            let id = self.item_at(folders.slot_at(place as u32)).ok_or(!CLOSED)?;
             // What is in a volume inside another one is listed there.
             if !is_entered(self.flags(id)) || self.parent_slot(id) != NO_SLOT && volumes.contains(path) {
-                return None;
+                return Err(!CLOSED);
             }
             let path = if path == "/" { path } else { path.trim_end_matches('/') };
-            // One that is gone or closed shows in the folder it is in.
-            let seen = fs::symlink_metadata(path).ok().filter(|seen| seen.is_dir() && !is_in_cloud(seen))?;
+            // One that is gone shows in the folder it is in.
+            let seen = fs::symlink_metadata(path).map_err(|error| error.kind() != io::ErrorKind::NotFound)?;
+            if !seen.is_dir() || is_in_cloud(&seen) {
+                return Err(!CLOSED);
+            }
             let changed = seen.ctime().max(0) as u64 * 1_000_000_000 + seen.ctime_nsec().max(0) as u64;
-            Some(Seen { device: seen.dev(), inode: seen.ino() & !MOUNTED, changed, modified: seconds(seen.mtime()) })
+            Ok(Seen { device: seen.dev(), inode: seen.ino() & !MOUNTED, changed, modified: seconds(seen.mtime()) })
         };
-        let seen: Vec<Option<Seen>> = paths.par_iter().enumerate().map(look).collect();
+        let seen: Vec<Result<Seen, bool>> = paths.par_iter().enumerate().map(look).collect();
 
         let mut wanted: Vec<Option<Vec<Folder>>> = self.volumes.iter().map(|_| None).collect();
-        let (mut inodes, mut dates) = (Vec::with_capacity(seen.len()), Vec::new());
+        let (mut inodes, mut dates, mut closed) = (Vec::with_capacity(seen.len()), Vec::new(), Vec::new());
         // Everything before these places is read with a folder above it, or shows another file system by now.
         let (mut covered, mut hidden) = (0, 0);
         for (place, now_there) in (0..).zip(&seen) {
             let slot = folders.slot_at(place);
             let known = self.inodes.binary_search_by_key(&slot, |one| one.0).ok().map(|at| self.inodes[at].1);
-            let Some(there) = now_there.as_ref().filter(|_| place >= hidden) else {
-                inodes.extend(known.map(|inode| (slot, inode)));
-                continue;
-            };
             let id = self.item_at(slot).expect("a listed folder is there");
+            let there = match now_there {
+                Ok(there) if place >= hidden => there,
+                other => {
+                    inodes.extend(known.map(|inode| (slot, inode)));
+                    closed.extend((*other == Err(true)).then_some(id));
+                    continue;
+                }
+            };
             let above = self.parent(id);
             let device = match above {
-                Some(above) => folders.place(above).and_then(|above| seen[above as usize].as_ref()).map(|above| above.device),
+                Some(above) => folders.place(above).and_then(|above| seen[above as usize].as_ref().ok()).map(|above| above.device),
                 None => fs::metadata(Path::new(&paths[place as usize]).join("..")).ok().map(|above| above.dev()),
             };
             let is_mounted = device.is_some_and(|device| device != there.device);
@@ -158,6 +168,11 @@ impl Index {
         for (id, modified) in dates {
             let (columns, at) = self.column_mut(id);
             columns.modified[at] = modified;
+        }
+        // These are read as soon as they can be, whatever their date is then.
+        for id in closed {
+            let (columns, at) = self.column_mut(id);
+            columns.flags[at] = Flags(columns.flags[at].0 | Flags::UNREADABLE.0);
         }
         wanted
     }
@@ -321,10 +336,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        fs::create_dir(root.join("closed")).unwrap();
+        fs::create_dir_all(root.join("closed").join("inside")).unwrap();
         let mut index = scan(&[root.display().to_string()], &Excluded::default(), |_| true).unwrap();
         fs::write(root.join("closed").join("a"), b"a").unwrap();
-        fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0)).unwrap();
+        fs::write(root.join("closed").join("inside").join("b"), b"b").unwrap();
+        fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0o0)).unwrap();
         index.catch_up(&Excluded::default(), false);
         fs::set_permissions(root.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
         // As if the folder had been open to another program all the time, so that its date says nothing.
