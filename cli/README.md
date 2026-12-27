@@ -115,9 +115,9 @@ the path for any backslash, so `/^a.*\.pl$` finds nothing there and works in
 
 Build the live index once with `bt index`.
 
-The default build uses all built-in drives. Add a drive such as `C:` to limit
-it, or a folder such as `/home` on Linux and macOS. `bt index --status` shows the
-state of the index.
+The default build uses all built-in drives except FAT32 ones. Name drives to use
+only those, such as `bt index C: G:`, or folders such as `/home` on Linux and
+macOS. `bt index --status` shows the state of the index.
 
 On Windows, `--no-admin` reads folders one by one without asking for
 administrator rights. It takes a minute or more instead of seconds.

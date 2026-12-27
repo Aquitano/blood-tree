@@ -368,7 +368,7 @@ impl Kept {
         for id in tree.ids() {
             let is_inside = tree.parent(id).is_none_or(|up| kept.has(up));
             // The scanner makes up folders for lost files and for what NTFS keeps for itself.
-            let is_real = volume.number(tree, id) >> VOLUME_SHIFT == 0;
+            let is_real = (tree.record(id) | volume.number(tree, id)) >> VOLUME_SHIFT == 0;
             kept.is_kept[id as usize] = is_inside && is_real && (id == ROOT || !is_excluded(tree, id));
             kept.count += usize::from(kept.has(id));
         }

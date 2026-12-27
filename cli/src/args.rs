@@ -142,7 +142,7 @@ On Linux and macOS a search finds what was there at the last bt index.")]
     },
     /// Build the live search index or show its status
     Index {
-        /// Drives such as C: on Windows, or folders such as /home elsewhere [default: all built-in drives]
+        /// Drives such as C: on Windows, or folders such as /home elsewhere [default: all built-in drives except FAT32 ones]
         drives: Vec<String>,
         /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out on Windows, nothing elsewhere]
         #[arg(long, value_name = "FOLDER")]
