@@ -74,7 +74,7 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     }
     let drives = if drives.is_empty() { index::followed_drives() } else { drives.iter().map(|d| d.trim_end_matches('\\').to_uppercase()).collect() };
     if drives.is_empty() {
-        bail!("No built-in NTFS drive has a change journal, so there is nothing to follow");
+        bail!("No built-in drive can be read, so there is nothing to follow");
     }
     let excluded = if without.is_empty() { Excluded::of_this_user() } else { Excluded { folders: without, system: true, hidden: false } };
     let bar = spinner(format!("Waiting for administrator rights to read {}", drives.join(" and ")));

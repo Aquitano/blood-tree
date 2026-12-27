@@ -145,7 +145,7 @@ The first bt index asks for administrator rights once. After that nothing here n
     /// Build the live search index or show its status
     #[cfg(windows)]
     Index {
-        /// Drives such as C: [default: all built-in NTFS drives]
+        /// Drives such as C: [default: all built-in drives except FAT32 ones]
         drives: Vec<String>,
         /// Leave out folders with this name or path. Can be repeated [default: what Everything leaves out]
         #[arg(long, value_name = "FOLDER")]

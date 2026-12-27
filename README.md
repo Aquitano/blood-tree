@@ -17,7 +17,7 @@
 `blood-tree` scans a folder or drive and shows which files and folders use the
 space. The window gives you a list and a treemap. `bt` gives the same scan to a
 terminal, script or agent. On Windows, live search can index every built-in
-NTFS drive and follow file changes.
+drive and follow file changes.
 
 <p align="center">
   <img src="assets/readme-screenshot.png" alt="blood-tree showing a folder list beside a treemap" width="100%">
@@ -63,8 +63,8 @@ reads the disk.
 
 ### Search files as you type on Windows
 
-The search page finds files and folders by name across all built-in NTFS drives.
-It uses the same search syntax as [Everything](https://www.voidtools.com/) and
+The search page finds files and folders by name across all built-in drives
+except FAT32 ones, because Google Drive looks like one. It uses the same search syntax as [Everything](https://www.voidtools.com/) and
 skips the folders excluded in Everything.
 
 blood-tree reads your drives once and then follows every change. You choose how
@@ -92,8 +92,14 @@ Good to know:
 - If too much changed while blood-tree was not running, it reads the drives again
   in the background. You can keep searching the old index. `F5` starts the same
   read.
+- An index from an older version lacks drives such as a Dev Drive. To add them,
+  pick `Folders to skip...` in the `...` menu and read the drives from there.
 - Windows reports the new size of a file once every program has closed it, so a
   log that is still open can show an older size.
+- Drives that are not NTFS, such as a Dev Drive, are read again at each start and
+  now and then while the search is open. A file deleted while a program had it
+  open can stay in the list until then: about 10 seconds, or longer on a drive
+  that takes more than half a second to read.
 - The list shows the first 10,000 matches and counts all of them.
 - Items from different folders get a shorter Explorer menu. Above 500 items, only
   blood-tree's own entries show.

@@ -78,7 +78,7 @@ struct View {
 }
 
 unsafe extern "C" {
-    fn bt_open(root: *const u8, len: usize, threads: u32, raw: u32) -> u64;
+    fn bt_open(root: *const u8, len: usize, threads: u32, mode: u32) -> u64;
     fn bt_exclude(handle: u64, path: *const u8, len: usize) -> i32;
     fn bt_step(handle: u64, progress: *mut Progress) -> i32;
     fn bt_view(handle: u64, out: *mut View) -> i32;
@@ -113,13 +113,17 @@ pub struct ScanOptions {
     pub threads: usize,
     /// Absolute folders that are listed but not entered.
     pub exclude: Vec<PathBuf>,
+    /// The same for every folder with one of these names, spelled as on disk.
+    pub exclude_names: Vec<String>,
     /// Read the NTFS Master File Table directly when the root is a volume this process may read.
     pub raw: bool,
+    /// List the root alone and enter none of its folders.
+    pub is_shallow: bool,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        ScanOptions { threads: 0, exclude: Vec::new(), raw: true }
+        ScanOptions { threads: 0, exclude: Vec::new(), exclude_names: Vec::new(), raw: true, is_shallow: false }
     }
 }
 
@@ -201,11 +205,13 @@ impl Tree {
         let verbatim = root.canonicalize().map_err(|_| ScanError::Unreadable(root.to_owned()))?;
         let path = verbatim.to_str().ok_or_else(|| ScanError::NotUnicode(root.to_owned()))?;
 
+        let mode = if options.is_shallow { 2 } else { options.raw.into() };
         // SAFETY: the pointer and length describe `path`, which outlives the call.
-        let handle = Handle(unsafe { bt_open(path.as_ptr(), path.len(), options.threads as u32, options.raw.into()) });
-        for relative in options.exclude.iter().filter_map(|folder| relative_to(&verbatim, folder)) {
-            // SAFETY: the pointer and length describe `relative`, which outlives the call.
-            if unsafe { bt_exclude(handle.0, relative.as_ptr(), relative.len()) } != 1 {
+        let handle = Handle(unsafe { bt_open(path.as_ptr(), path.len(), options.threads as u32, mode) });
+        let anywhere = options.exclude_names.iter().map(|name| format!("/{name}"));
+        for folder in options.exclude.iter().filter_map(|folder| relative_to(&verbatim, folder)).chain(anywhere) {
+            // SAFETY: the pointer and length describe `folder`, which outlives the call.
+            if unsafe { bt_exclude(handle.0, folder.as_ptr(), folder.len()) } != 1 {
                 return Err(ScanError::Scanner);
             }
         }
@@ -444,6 +450,12 @@ mod tests {
         let options = ScanOptions { exclude: vec![skipped], ..ScanOptions::default() };
         let tree = Tree::scan_with(dir.path(), &options, |_| true).unwrap();
         assert_eq!((tree.files(ROOT), tree.info(ROOT).dirs, tree.size(ROOT)), (1, 3, 10_000));
+        let options = ScanOptions { exclude_names: vec!["skip".to_owned()], ..ScanOptions::default() };
+        let tree = Tree::scan_with(dir.path(), &options, |_| true).unwrap();
+        assert_eq!((tree.files(ROOT), tree.info(ROOT).dirs), (0, 3));
+
+        let alone = Tree::scan_with(dir.path(), &ScanOptions { is_shallow: true, ..ScanOptions::default() }, |_| true).unwrap();
+        assert_eq!((alone.files(ROOT), alone.info(ROOT).dirs), (0, 2));
     }
 
     #[test]

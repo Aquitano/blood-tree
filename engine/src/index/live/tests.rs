@@ -55,10 +55,11 @@ proptest! {
         let drive = crate::scan::display_path(&root).display().to_string();
         // The scanner gives its root the number of a drive's root, which this folder does not have.
         let top = root.join("top");
-        let Some(mut volume) = Volume::at_end(drive.clone()) else {
+        let mut volume = Volume::at_end(drive.clone());
+        if !volume.has_journal() {
             eprintln!("{drive} keeps no journal, so there is nothing to follow");
             return Ok(());
-        };
+        }
         fs::create_dir(&top).unwrap();
         let tree = Tree::scan(&root, |_| true).unwrap();
         // The last news of the top folder itself, which would take it out of the list.
@@ -68,29 +69,95 @@ proptest! {
         while !journal.read(&mut volume).unwrap().iter().any(is_closed) {
             prop_assert!(Instant::now() < deadline, "the journal never told of the new folder");
         }
-        let excluded = Excluded { folders: vec!["node_modules".to_owned()], ..Excluded::default() };
-        let source = Source { volume, tree };
-        let live = Live::new(Index::new(vec![source], |_, _| false), excluded, dir.path().with_extension("index"));
-        for round in rounds {
-            round.into_iter().for_each(|step| take(&top, step));
-            let on_disk = walk(&top, |path| !(path.is_dir() && path.ends_with("node_modules")));
-            let mut expected: Vec<(String, u64)> = on_disk.iter().map(|(path, size)| (format!("{drive}\\{}", path.strip_prefix(&root).unwrap().display()), *size)).collect();
-            expected.sort();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                live.catch_up_once();
-                let index = live.read();
-                let left = index.all_ids().filter(|&id| !index.is_gone(id) && index.folder(id).starts_with(&format!("{drive}\\top")));
-                let mut listed: Vec<(String, u64)> = left.map(|id| (index.path(id), index.info(id).size)).collect();
-                listed.sort();
-                if listed == expected {
-                    break;
-                }
-                // While another program, such as a virus scanner, has a file open, the journal tells of each kind of change once.
-                prop_assert!(Instant::now() < deadline, "{:?} {:?} instead of {:?}", live.health(), listed, expected);
+        all_end_up_in_the_index(&root, Source { volume, tree }, rounds)?;
+    }
+
+    #[test]
+    fn any_changes_on_a_drive_without_a_journal_end_up_in_the_index(rounds in vec(vec(step(), 1..20), 1..5)) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("top")).unwrap();
+        let volume = Volume { name: crate::scan::display_path(&root).display().to_string(), journal: 0, next: 0 };
+        let tree = Tree::scan(&root, |_| true).unwrap();
+        // A folder only learns the new size of a file when that is written under the name it has there.
+        let rounds = rounds.into_iter().map(|round| round.into_iter().filter(|step| step.0 != 6).collect()).collect();
+        all_end_up_in_the_index(&root, Source { volume, tree }, rounds)?;
+    }
+}
+
+/// Takes the steps in the folder `top` of `root`, and expects the index to show the same as the disk after each round.
+fn all_end_up_in_the_index(root: &Path, source: Source, rounds: Vec<Vec<Step>>) -> Result<(), TestCaseError> {
+    let (drive, top) = (source.volume.name.clone(), root.join("top"));
+    let excluded = Excluded { folders: vec!["node_modules".to_owned()], ..Excluded::default() };
+    let live = Live::new(Index::new(vec![source], |_, _| false), excluded, root.with_extension("index"));
+    live.set_watched(true);
+    let mut followers = [None];
+    for round in rounds {
+        round.into_iter().for_each(|step| take(&top, step));
+        let on_disk = walk(&top, |path| !(path.is_dir() && path.ends_with("node_modules")));
+        let mut expected: Vec<(String, u64)> = on_disk.iter().map(|(path, size)| (format!("{drive}\\{}", path.strip_prefix(root).unwrap().display()), *size)).collect();
+        expected.sort();
+        // Without a journal the whole drive is read again after 10 seconds. Only ReFS, which does not tell of every
+        // deletion, may need that.
+        let patience = if Volume::at_end(drive.clone()).has_journal() { 8 } else { 20 };
+        let deadline = Instant::now() + Duration::from_secs(patience);
+        loop {
+            live.catch_up(&mut followers, &|_| {});
+            let index = live.read();
+            let left = index.all_ids().filter(|&id| !index.is_gone(id) && index.folder(id).starts_with(&format!("{drive}\\top")));
+            let mut listed: Vec<(String, u64)> = left.map(|id| (index.path(id), index.info(id).size)).collect();
+            listed.sort();
+            if listed == expected {
+                break;
             }
+            // While another program, such as a virus scanner, has a file open, the journal tells of each kind of change once.
+            prop_assert!(Instant::now() < deadline, "{:?} {:?} instead of {:?}", live.health(), listed, expected);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn folders_without_a_journal_keep_their_own_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let inside = |path: &str| root.join(path);
+    for (folder, file) in [("a", "in a"), ("b", "in b")] {
+        fs::create_dir(inside(folder)).unwrap();
+        fs::write(inside(folder).join(file), b"abc").unwrap();
+    }
+    fs::create_dir_all(inside("old/deep")).unwrap();
+    let volume = Volume { name: crate::scan::display_path(&root).display().to_string(), journal: 0, next: 0 };
+    let length = volume.name.len() + 1;
+    let tree = Tree::scan(&root, |_| true).unwrap();
+    let live = Live::new(Index::new(vec![Source { volume, tree }], |_, _| false), Excluded::default(), root.with_extension("index"));
+    let mut followers = [None];
+    let mut expect = |wanted: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            live.catch_up(&mut followers, &|_| {});
+            let index = live.read();
+            let mut listed: Vec<String> = index.all_ids().filter(|&id| !index.is_gone(id)).map(|id| index.path(id)[length..].to_owned()).collect();
+            listed.sort();
+            if listed == wanted {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{listed:?} instead of {wanted:?}");
+        }
+    };
+    // What is new must not take over what was in a folder that went at the same time.
+    fs::remove_dir_all(inside("old")).unwrap();
+    fs::write(inside("a/new"), b"abc").unwrap();
+    expect(&["", "a", r"a\in a", r"a\new", "b", r"b\in b"]);
+    fs::remove_file(inside("a/new")).unwrap();
+    // Folders that trade names look the same from above.
+    for (from, to) in [("a", "c"), ("b", "a"), ("c", "b")] {
+        fs::rename(inside(from), inside(to)).unwrap();
+    }
+    expect(&["", "a", r"a\in b", "b", r"b\in a"]);
+    fs::remove_dir_all(inside("a")).unwrap();
+    fs::write(inside("a"), b"a file now").unwrap();
+    expect(&["", "a", "b", r"b\in a"]);
 }
 
 /// Follows the real drive that holds a temporary folder, but lists only that folder.
@@ -107,10 +174,11 @@ fn follows_what_happens_on_a_real_drive() {
     // The index takes the temporary folder for the drive, so nothing outside of it is listed.
     let drive = crate::scan::display_path(&root).display().to_string();
     let length = drive.len() + 1;
-    let Some(volume) = Volume::at_end(drive.clone()) else {
+    let volume = Volume::at_end(drive.clone());
+    if !volume.has_journal() {
         eprintln!("{drive} keeps no journal, so there is nothing to follow");
         return;
-    };
+    }
     let tree = Tree::scan(&root, |_| true).unwrap();
     let excluded = Excluded { folders: vec!["node_modules".to_owned()], ..Excluded::default() };
     let source = Source { volume, tree };

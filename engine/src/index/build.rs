@@ -7,21 +7,22 @@ use super::journal::Journal;
 use super::live::Live;
 use super::pipe::{self, HelperError};
 use super::{Excluded, Index, MOST_VOLUMES, Source, Volume};
-use crate::scan::{Progress, ScanError, ScanOptions, Tree};
+use crate::scan::{Progress, ScanError, Tree};
 use crate::volumes::{VolumeKind, volumes};
 
-/// The drives that can be followed: built-in NTFS ones.
+/// The built-in drives.
 pub fn followed_drives() -> Vec<String> {
-    let is_followed = |v: &crate::volumes::Volume| v.file_system == "NTFS" && v.kind == VolumeKind::Fixed;
+    // Google Drive and its like pretend to be a built-in FAT32 drive, and reading them asks a server for every folder.
+    let is_followed = |v: &crate::volumes::Volume| v.kind == VolumeKind::Fixed && v.file_system != "FAT32";
     let name = |v: crate::volumes::Volume| v.root.to_string_lossy().trim_end_matches('\\').to_owned();
-    volumes().into_iter().filter(is_followed).map(name).filter(|drive| Journal::open(drive).is_some_and(|j| j.end().is_some())).collect()
+    volumes().into_iter().filter(is_followed).filter(|v| fs::read_dir(&v.root).is_ok()).map(name).collect()
 }
 
 impl Volume {
-    /// The drive `name` with everything up to now taken as read. `None` when it keeps no journal.
-    pub fn at_end(name: String) -> Option<Volume> {
-        let (journal, next) = Journal::open(&name)?.end()?;
-        Some(Volume { name, journal, next })
+    /// The drive `name` with everything up to now taken as read.
+    pub fn at_end(name: String) -> Volume {
+        let (journal, next) = Journal::open(&name).and_then(|journal| journal.end()).unwrap_or_default();
+        Volume { name, journal, next }
     }
 }
 
@@ -31,16 +32,14 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
     let mut before = Progress::default();
     for drive in drives {
         let root = PathBuf::from(format!("{drive}\\"));
-        // What changes during the scan is read again from the journal.
-        let volume = Volume::at_end(drive.clone()).ok_or_else(|| ScanError::Unreadable(root.clone()))?;
-        // Listing a folder by folder is slow, so the ones that are left out by their path are not even opened.
-        let exclude = excluded.folders.iter().filter(|folder| folder.contains('\\')).map(PathBuf::from).collect();
+        // What changes during the scan is read again, from the journal where there is one.
+        let volume = Volume::at_end(drive.clone());
         let mut last = Progress::default();
-        let tree = Tree::scan_with(&root, &ScanOptions { exclude, ..ScanOptions::default() }, |p| {
+        let tree = Tree::scan_with(&root, &excluded.scan_options(), |p| {
             last = p;
             on_progress(Progress { files: before.files + p.files, dirs: before.dirs + p.dirs, allocated: before.allocated + p.allocated, total: before.total + p.total })
         })?;
-        if !tree.has_records() {
+        if volume.has_journal() && !tree.has_records() {
             return Err(ScanError::Unreadable(root));
         }
         before = Progress { files: before.files + last.files, dirs: before.dirs + last.dirs, allocated: before.allocated + last.allocated, total: before.total + last.total };

@@ -12,6 +12,7 @@ use rayon::prelude::*;
 
 use super::change::Link;
 use super::journal::{Change, Journal, Lost, Seen};
+use super::watched::Watched;
 use super::{Excluded, FileError, Index, ItemId, Slot, VOLUME_SHIFT, Volume};
 use crate::scan::{Flags, Method, ROOT, ScanOptions, Tree};
 
@@ -61,6 +62,18 @@ pub struct Live {
     taking_in: Mutex<()>,
     /// Wakes the follower early, and those who wait for it.
     rounds: (Mutex<Rounds>, Condvar),
+}
+
+/// How a drive tells what happens on it.
+enum Follower {
+    Journal(Journal),
+    Watched(Watched),
+}
+
+impl Follower {
+    fn open(volume: &Volume) -> Option<Follower> {
+        if volume.has_journal() { Journal::open(&volume.name).map(Follower::Journal) } else { Watched::open(&volume.name).map(Follower::Watched) }
+    }
 }
 
 /// Counts how often someone wanted the latest changes, and how many of those wishes are fulfilled.
@@ -120,10 +133,10 @@ impl Live {
     /// Follows the drives until [`Live::stop`].
     pub fn follow(&self, on_event: impl Fn(Event)) {
         let mut saved: Vec<u64> = self.read().volumes.iter().map(|v| v.next).collect();
-        let mut journals: Vec<Option<Journal>> = saved.iter().map(|_| None).collect();
+        let mut followers: Vec<Option<Follower>> = saved.iter().map(|_| None).collect();
         while !self.is_stopped.load(Relaxed) {
             let asked = self.rounds().asked;
-            if self.catch_up(&mut journals, &on_event) {
+            if self.catch_up(&mut followers, &on_event) {
                 on_event(Event::Changed);
             }
             let next: Vec<u64> = self.read().volumes.iter().map(|v| v.next).collect();
@@ -165,6 +178,16 @@ impl Live {
         let _ = self.rounds.1.wait_timeout_while(rounds, LONGEST_WAIT, |rounds| rounds.done < mine && !self.is_stopped.load(Relaxed));
     }
 
+    /// Whether somebody looks at the index or waits for it.
+    pub(super) fn is_wanted(&self) -> bool {
+        let rounds = self.rounds();
+        self.is_watched.load(Relaxed) || rounds.asked != rounds.done
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.is_stopped.load(Relaxed)
+    }
+
     pub fn stop(&self) {
         let _rounds = self.rounds();
         self.is_stopped.store(true, Relaxed);
@@ -173,22 +196,27 @@ impl Live {
 
     /// Takes in everything that happened up to now, once. Returns whether that changed anything.
     pub fn catch_up_once(&self) -> bool {
-        let mut journals: Vec<Option<Journal>> = self.health().iter().map(|_| None).collect();
-        self.catch_up(&mut journals, &|_| {})
+        let mut followers: Vec<Option<Follower>> = self.health().iter().map(|_| None).collect();
+        self.catch_up(&mut followers, &|_| {})
     }
 
-    fn catch_up(&self, journals: &mut [Option<Journal>], on_event: &dyn Fn(Event)) -> bool {
+    fn catch_up(&self, followers: &mut [Option<Follower>], on_event: &dyn Fn(Event)) -> bool {
         let _taking_in = self.taking_in.lock().unwrap_or_else(PoisonError::into_inner);
         let before = (self.read().version, self.health());
-        for (at, journal) in journals.iter_mut().enumerate() {
+        for (at, follower) in followers.iter_mut().enumerate() {
             let volume = self.read().volumes[at].clone();
             if before.1[at] == Health::Outdated {
                 continue;
             }
-            let opened = journal.take().or_else(|| Journal::open(&volume.name));
-            let health = match opened.as_ref().map_or(Err(Lost::Away), |journal| self.follow_volume(at as u32, volume, journal)) {
+            let mut opened = follower.take().or_else(|| Follower::open(&volume));
+            let followed = match &mut opened {
+                Some(Follower::Journal(journal)) => self.follow_journal(at as u32, volume, journal),
+                Some(Follower::Watched(watched)) => watched.follow(self, at as u32),
+                None => Err(Lost::Away),
+            };
+            let health = match followed {
                 Ok(()) => {
-                    *journal = opened;
+                    *follower = opened;
                     Health::Live
                 }
                 Err(Lost::Away) => Health::Away,
@@ -205,7 +233,7 @@ impl Live {
         before != (self.read().version, self.health())
     }
 
-    fn follow_volume(&self, at: u32, mut volume: Volume, journal: &Journal) -> Result<(), Lost> {
+    fn follow_journal(&self, at: u32, mut volume: Volume, journal: &Journal) -> Result<(), Lost> {
         // A drive letter can come back as another drive.
         if journal.end().ok_or(Lost::Away)?.0 != volume.journal {
             return Err(Lost::Behind);
@@ -306,7 +334,7 @@ impl Live {
         true
     }
 
-    fn remove_inside(&self, folders: &[Slot]) {
+    pub(super) fn remove_inside(&self, folders: &[Slot]) {
         if !folders.is_empty() {
             self.change(|index| index.remove_inside(folders));
         }
@@ -336,7 +364,7 @@ impl Live {
         Some(!links.is_empty())
     }
 
-    fn in_steps<T>(&self, all: &[T], mut work: impl FnMut(&mut Index, &T)) {
+    pub(super) fn in_steps<T>(&self, all: &[T], mut work: impl FnMut(&mut Index, &T)) {
         for some in all.chunks(FILES_PER_LOCK) {
             self.change(|index| some.iter().for_each(|one| work(index, one)));
         }
@@ -344,7 +372,7 @@ impl Live {
 
     /// Lists the contents of a folder that moved here from a place that is not listed. The journal only tells of the folder.
     fn add_inside(&self, folder: Slot, path: &Path) {
-        let Ok(tree) = Tree::scan_with(path, &ScanOptions { raw: false, ..ScanOptions::default() }, |_| !self.is_stopped.load(Relaxed)) else { return };
+        let Ok(tree) = Tree::scan_with(path, &ScanOptions { raw: false, ..self.excluded.scan_options() }, |_| !self.is_stopped.load(Relaxed)) else { return };
         if !tree.has_records() || tree.method() != Method::Walk {
             return;
         }

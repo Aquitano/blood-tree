@@ -105,17 +105,23 @@ impl Index {
         }
     }
 
+    /// What is right inside these folders.
+    pub(super) fn right_inside(&self, folders: &HashSet<Slot>) -> Vec<ItemId> {
+        let is_inside = |columns: &Columns, first: ItemId| -> Vec<ItemId> {
+            let items = columns.parents.par_iter().zip(&columns.flags).enumerate().with_min_len(1 << 16);
+            items.filter(|(_, (parent, flags))| !flags.has(GONE) && folders.contains(parent)).map(|(at, _)| first + at as u32).collect()
+        };
+        let mut inside = is_inside(&self.items, 0);
+        inside.extend(is_inside(&self.recent, self.sorted_len()));
+        inside
+    }
+
     /// Removes what is left inside folders that are gone or no longer listed, such as one that moved to
     /// the recycle bin. Its contents never hear of that themselves.
     pub fn remove_inside(&mut self, folders: &[Slot]) {
         let mut folders: HashSet<Slot> = folders.iter().copied().filter(|&slot| self.item_at(slot).is_none()).collect();
         while !folders.is_empty() {
-            let is_inside = |columns: &Columns, first: ItemId| -> Vec<ItemId> {
-                let items = columns.parents.par_iter().zip(&columns.flags).enumerate().with_min_len(1 << 16);
-                items.filter(|(_, (parent, flags))| !flags.has(GONE) && folders.contains(parent)).map(|(at, _)| first + at as u32).collect()
-            };
-            let mut left = is_inside(&self.items, 0);
-            left.extend(is_inside(&self.recent, self.sorted_len()));
+            let left = self.right_inside(&folders);
             let inner: HashSet<ItemId> = left.iter().copied().filter(|&id| self.is_dir(id)).collect();
             let volumes = self.slots.iter().enumerate().filter(|_| !inner.is_empty());
             let pairs = volumes.flat_map(|(at, slots)| slots.pairs(|id| inner.contains(&id), (at as u32) << VOLUME_SHIFT));
