@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use super::live::{Health, Live, default_file, scan};
+use super::build::{default_file, scan};
+use super::live::{Health, Live};
 use super::{Excluded, Index, Order};
 use crate::elevation::{self, ElevationError};
 use crate::query::{Dialect, Query, QueryError};

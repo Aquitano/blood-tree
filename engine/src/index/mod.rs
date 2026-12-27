@@ -3,6 +3,8 @@
 //! Items are numbered in the order of their names, so whatever a search finds is already sorted. What
 //! came since the index was built has its own small part behind that, until [`Index::settle`] sorts it in.
 
+#[cfg(windows)]
+mod build;
 mod change;
 mod excluded;
 mod file;
@@ -32,7 +34,9 @@ use names::{NameId, Names, compare};
 pub use excluded::Excluded;
 pub use file::FileError;
 #[cfg(windows)]
-pub use live::{Event, Health, Live, create, default_file, followed_drives};
+pub use build::{create, default_file, followed_drives};
+#[cfg(windows)]
+pub use live::{Event, Health, Live};
 pub use search::{Found, Order, SortBy};
 use slots::Slots;
 

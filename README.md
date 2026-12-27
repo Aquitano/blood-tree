@@ -30,7 +30,7 @@ toolchain and LLVM (`clang` and `lld-link`) too.
 ```sh
 mise trust
 mise install
-mise run run                 # open the window
+mise run app                 # open the window
 mise run bt C:\Users         # use the CLI
 mise run test
 ```
