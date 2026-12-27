@@ -18,8 +18,6 @@ pub enum Health {
     Away,
     /// Too much changed while nobody watched, so only a new scan can tell what is on it.
     Outdated,
-    /// As it was when the index was saved, because nothing follows it.
-    Saved,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

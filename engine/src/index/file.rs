@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::names::Names;
 use super::slots::Slots;
-use super::{Columns, Excluded, Index, Volume, next_numbering};
+use super::{Columns, Excluded, Index, Reading, Volume, next_numbering};
 use crate::scan::Flags;
 
 /// The first bytes of every index file. The number goes up when the rest changes.
@@ -39,6 +39,10 @@ impl From<io::Error> for FileError {
 #[derive(Serialize, Deserialize)]
 struct Header {
     volumes: Vec<Volume>,
+    #[serde(default)]
+    read: Reading,
+    #[serde(default)]
+    inodes: usize,
     items: usize,
     names: u32,
     text: usize,
@@ -57,6 +61,8 @@ impl Index {
         assert!(!self.is_changed(), "only a settled index can be saved");
         let header = Header {
             volumes: self.volumes.clone(),
+            read: self.read,
+            inodes: self.inodes.len(),
             items: self.items.flags.len(),
             names: self.names.count,
             text: self.names.text.len(),
@@ -82,6 +88,8 @@ impl Index {
             write_column(&mut out, &slots.before)?;
             write_column(&mut out, &slots.items)?;
         }
+        write_column(&mut out, &self.inodes.iter().map(|(slot, _)| *slot).collect::<Vec<u32>>())?;
+        write_column(&mut out, &self.inodes.iter().map(|(_, inode)| *inode).collect::<Vec<u64>>())?;
         out.flush()
     }
 
@@ -112,7 +120,7 @@ impl Index {
         let input = &mut input;
         let header: Vec<u8> = read_column(input, length as usize)?;
         let header: Header = serde_json::from_slice(&header).map_err(|_| FileError::Damaged)?;
-        let mut index = Index { volumes: header.volumes, numbering: next_numbering(), ..Index::default() };
+        let mut index = Index { volumes: header.volumes, read: header.read, numbering: next_numbering(), ..Index::default() };
         index.names = Names::from_parts(read_column(input, header.text)?, read_column(input, header.blocks)?, header.names).ok_or(FileError::Damaged)?;
         index.first = read_column(input, header.names as usize + 1)?;
         index.items = Columns {
@@ -126,6 +134,7 @@ impl Index {
             let slots = Slots { used: read_column(input, words)?, before: read_column(input, groups)?, items: read_column(input, items)?, added: HashMap::new() };
             index.slots.push(slots);
         }
+        index.inodes = read_column::<u32>(input, header.inodes)?.into_iter().zip(read_column::<u64>(input, header.inodes)?).collect();
         index.second_names = header.second_names.into_iter().collect();
         Ok((index, header.excluded))
     }

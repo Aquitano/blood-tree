@@ -131,7 +131,7 @@ Terms: everything that find knows, and Everything's own:
   parent:C:\\data  child:Cargo.toml  childcount:>1000  dupe:  sizedupe:  content:needle  <a | b> !c
 
 The first bt index asks for administrator rights once on Windows. After that nothing here needs them.
-On Linux and macOS a search finds what was there at the last bt index.")]
+On Linux and macOS the first search builds the index, and every search brings it up to date.")]
     Search {
         query: String,
         #[arg(long, value_enum, default_value_t = SortKey::Name)]

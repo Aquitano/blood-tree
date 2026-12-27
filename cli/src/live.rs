@@ -1,4 +1,4 @@
-//! Asks the live index: the one of the running window, or else the one it saved. Only Windows has a window that keeps one.
+//! Asks the live index: the one of the running window, or else the saved one. Only Windows has a window that keeps one.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -52,25 +52,63 @@ fn ask(request: &Request) -> Result<Answer> {
         None => {
             let file = saved_file()?;
             let live = Live::open(&file).with_context(|| cannot_be_used(&file))?;
+            let started = std::time::Instant::now();
             live.catch_up_once();
+            // The next search starts from here, before the journal forgets. Without the file it only takes longer.
+            if started.elapsed() >= std::time::Duration::from_millis(500) && !pipe::is_running() {
+                let _ = live.keep();
+            }
             pipe::answer(&live, request)
         }
     };
     answer.map_err(|error| QueryMistake { query: request.query.clone(), error }.into())
 }
 
-/// Nothing tells what happened since the index was saved, and reading a whole disk again takes too long for a search.
+/// Nothing runs in the background here, so every search first takes in what changed since the last one.
 #[cfg(not(windows))]
 fn ask(request: &Request) -> Result<Answer> {
-    let file = saved_file()?;
+    /// Fewer folders than this are read again faster than the index is written.
+    const WORTH_KEEPING: usize = 1000;
+    let mistake = |error| QueryMistake { query: request.query.clone(), error };
+    // Someone who made a mistake should not wait for the disk.
+    let needs_sizes = request.needs_sizes().map_err(mistake)?;
+    let file = file()?;
+    if !file.exists() {
+        anstream::eprintln!("The first search reads the disk once. Later ones only read what changed.");
+        let excluded = Excluded::of_this_user();
+        let mut index = read(&file, &index::followed_drives(), &excluded, true)?;
+        if let Err(error) = index.keep(&excluded, &file) {
+            anstream::eprintln!("The index could not be saved, so the next search reads the disk again: {error}");
+        }
+        return Ok(index.answer(request, &vec![Health::Live; index.volumes.len()]).map_err(mistake)?);
+    }
     let saved = std::fs::File::open(&file)?;
-    let age = saved.metadata()?.modified()?.elapsed().unwrap_or_default();
-    let (index, _) = index::Index::load(saved).with_context(|| cannot_be_used(&file))?;
-    let answer = index.answer(request, &vec![Health::Saved; index.volumes.len()]).map_err(|error| QueryMistake { query: request.query.clone(), error })?;
-    if age.as_secs() >= 60 {
-        anstream::eprintln!("The index is from {} ago. Run bt index to read the disk again.", indicatif::HumanDuration(age));
+    let written = saved.metadata()?.modified()?;
+    let (mut index, excluded) = index::Index::load(saved).with_context(|| cannot_be_used(&file))?;
+    let is_whole = needs_sizes && index.has_old_sizes();
+    let bar = is_whole.then(|| spinner("Reading the disk again for sizes and dates".to_owned()));
+    let (health, count) = index.catch_up(&excluded, is_whole);
+    drop(bar);
+    // Without it the next search only takes longer. Another program may have built a new one in the meantime.
+    if (is_whole || count >= WORTH_KEEPING) && file.metadata()?.modified()? == written {
+        let _ = index.keep(&excluded, &file);
+    }
+    let mut answer = index.answer(request, &health).map_err(mistake)?;
+    if !needs_sizes {
+        answer.look_again();
+    } else if index.age_of_sizes().as_secs() >= 60 {
+        anstream::eprintln!("Files that were written in place since {} ago can have another size or date. bt index reads all of them again.", indicatif::HumanDuration(index.age_of_sizes()));
     }
     Ok(answer)
+}
+
+fn read(file: &std::path::Path, drives: &[String], excluded: &Excluded, no_admin: bool) -> Result<index::Index> {
+    let names = drives.iter().map(|drive| if drive.is_empty() { "/" } else { drive }).collect::<Vec<_>>().join(" and ");
+    let bar = spinner(if cfg!(windows) { format!("Waiting for administrator rights to read {names}") } else { format!("Reading {names}") });
+    Ok(index::read_drives(file, drives, excluded, no_admin, |p| {
+        bar.set_message(format!("Reading {names}: {} files", HumanCount(p.files)));
+        true
+    })?)
 }
 
 pub fn search<W: Write>(show: &mut Show<W>, options: &Options, query: String, sort: SortKey, is_descending: bool) -> Result<()> {
@@ -89,6 +127,8 @@ fn everything() -> Request {
 }
 
 pub fn status<W: Write>(show: &mut Show<W>) -> Result<()> {
+    #[cfg(not(windows))]
+    saved_file()?;
     Ok(show.index_state(&ask(&everything())?)?)
 }
 
@@ -114,17 +154,10 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
         bail!("No built-in drive can be read, so there is nothing to follow");
     }
     let excluded = if without.is_empty() { Excluded::of_this_user() } else { Excluded { folders: without, system: true, hidden: false } };
-    let names = drives.iter().map(|drive| if drive.is_empty() { "/" } else { drive }).collect::<Vec<_>>().join(" and ");
-    let bar = spinner(if cfg!(windows) { format!("Waiting for administrator rights to read {names}") } else { format!("Reading {names}") });
     let file = file()?;
-    let index = index::read_drives(&file, &drives, &excluded, no_admin, |p| {
-        bar.set_message(format!("Reading {names}: {} files", HumanCount(p.files)));
-        true
-    })?;
-    drop(bar);
     #[cfg(windows)]
     {
-        let live = Live::new(index, excluded.clone(), file);
+        let live = Live::new(read(&file, &drives, &excluded, no_admin)?, excluded.clone(), file);
         live.catch_up_once();
         if pipe::is_running() {
             bail!("A blood-tree window opened in the meantime and uses its own index, so this one was not saved");
@@ -134,8 +167,9 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     }
     #[cfg(not(windows))]
     {
-        index.save_as(&excluded, &file)?;
-        show.index_state(&index.answer(&everything(), &vec![Health::Saved; index.volumes.len()])?)?;
+        let mut index = read(&file, &drives, &excluded, no_admin)?;
+        index.keep(&excluded, &file)?;
+        show.index_state(&index.answer(&everything(), &vec![Health::Live; index.volumes.len()])?)?;
     }
     if !excluded.folders.is_empty() {
         anstream::eprintln!("Left out: {}", excluded.folders.join(", "));
