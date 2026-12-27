@@ -155,9 +155,13 @@ impl State {
             }
         }
         if let Some((result, took)) = done {
-            if result.is_ok() {
+            if let Ok(report) = &*result {
                 self.is_saved = job.is_saved;
                 self.read_volumes();
+                // What a saved scan lists may be gone.
+                if !self.is_saved && let Some(&file) = report.largest.first() {
+                    self.warm_up_menu(report.tree.path(file));
+                }
             }
             self.job = None;
             self.finish(*result, took);

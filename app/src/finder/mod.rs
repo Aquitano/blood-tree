@@ -258,10 +258,17 @@ impl State {
         self.finder.wait_shortly();
         self.finder.poll(self.settings.found_order);
         // Who has found something may want its menu next.
-        if self.finder.app.is_some() && !self.finder.text.text.is_empty() && !elevation::is_elevated()
+        if !self.finder.text.text.is_empty()
             && let Some(path) = self.finder.with_index(|index| self.finder.ids.first().map(|&id| index.path(id)))
         {
-            shell_menu::warm_up(path.into());
+            self.warm_up_menu(path.into());
+        }
+    }
+
+    /// Makes the first right click as fast as the later ones.
+    pub fn warm_up_menu(&self, file: PathBuf) {
+        if self.finder.app.is_some() && !elevation::is_elevated() {
+            shell_menu::warm_up(file);
         }
     }
 
