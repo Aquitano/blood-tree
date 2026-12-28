@@ -92,8 +92,11 @@ Good to know:
 - If too much changed while blood-tree was not running, it reads the drives again
   in the background. You can keep searching the old index. `F5` starts the same
   read.
-- An index from an older version lacks drives such as a Dev Drive. To add them,
-  pick `Folders to skip...` in the `...` menu and read the drives from there.
+- blood-tree looks for new built-in drives at each start and when you press
+  `F5`. To add one, it reads all drives again in the background. While a drive
+  from the index is not connected, only `F5` does this, because it drops that
+  drive. To keep a drive out, list it in `Folders to skip...` in the `...` menu,
+  such as `T:\`.
 - Windows reports the new size of a file once every program has closed it, so a
   log that is still open can show an older size.
 - Drives that are not NTFS, such as a Dev Drive, are read again at each start and

@@ -119,6 +119,10 @@ The default build uses all built-in drives except FAT32 ones. Name drives to use
 only those, such as `bt index C: G:`, or folders such as `/home` on Linux and
 macOS. `bt index --status` shows the state of the index.
 
+On Windows, the blood-tree window adds new built-in drives to the index. The
+drives that you do not name go into its `Folders to skip...`, so it leaves them
+out.
+
 On Windows, `--no-admin` reads folders one by one without asking for
 administrator rights. It takes a minute or more instead of seconds.
 

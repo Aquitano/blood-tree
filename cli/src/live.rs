@@ -135,7 +135,7 @@ pub fn status<W: Write>(show: &mut Show<W>) -> Result<()> {
 /// `C:` for `c:\`. Elsewhere any folder can be listed as if it were a drive.
 fn volume_name(drive: String) -> Result<String> {
     if cfg!(windows) {
-        return Ok(drive.trim_end_matches('\\').to_uppercase());
+        return Ok(drive.trim_end_matches(['\\', '/']).to_uppercase());
     }
     let path = std::fs::canonicalize(&drive).with_context(|| format!("could not open {drive}"))?;
     let path = path.to_str().with_context(|| format!("{drive} is not a valid Unicode path"))?;
@@ -153,7 +153,11 @@ pub fn index<W: Write>(show: &mut Show<W>, drives: Vec<String>, without: Vec<Str
     if drives.is_empty() {
         bail!("No built-in drive can be read, so there is nothing to follow");
     }
-    let excluded = if without.is_empty() { Excluded::of_this_user() } else { Excluded { folders: without, system: true, hidden: false } };
+    let mut excluded = if without.is_empty() { Excluded::of_this_user() } else { Excluded { folders: without, system: true, hidden: false } };
+    if cfg!(windows) {
+        // Otherwise the window would add the drives that were not named.
+        excluded.folders.extend(index::new_drives(&drives, &excluded).into_iter().map(|drive| drive + "\\"));
+    }
     let file = file()?;
     #[cfg(windows)]
     {
