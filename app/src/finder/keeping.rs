@@ -1,5 +1,6 @@
 //! Builds the index, keeps it up to date in the background, and answers for it.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -113,6 +114,11 @@ impl Finder {
                     if shared.set_first(&live) {
                         // What changed since yesterday comes a moment later.
                         send(Message::Loaded(Ok(())));
+                        let drives: Vec<String> = live.read().volumes.iter().map(|v| v.name.clone()).collect();
+                        // Reading the drives again drops one that is not connected, so that is left to `F5`.
+                        if drives.iter().all(|drive| Path::new(&format!("{drive}\\")).exists()) && !index::new_drives(&drives, &live.excluded).is_empty() {
+                            send(Message::Outdated);
+                        }
                         follow(&live, &shared, send);
                     }
                 }
@@ -136,16 +142,13 @@ impl Finder {
         self.read_drives(drives, excluded, without_admin);
     }
 
-    /// Reads the same drives again without asking for anything. The old index answers until that is done.
+    /// Reads the drives again, and new ones too, without asking for anything. The old index answers until that is done.
     pub fn rebuild(&mut self) {
         let Some(live) = self.live().filter(|_| self.building.is_none()) else { return };
         let names = live.read().volumes.iter().map(|v| v.name.clone()).collect::<Vec<_>>();
         // A drive that is not there would make the whole scan fail, and with it the drives that need one.
         let (away, drives): (Vec<_>, Vec<_>) = names.into_iter().zip(live.health()).partition(|(_, health)| *health == Health::Away);
         let drives: Vec<String> = drives.into_iter().map(|(name, _)| name).collect();
-        if drives.is_empty() {
-            return;
-        }
         for (drive, _) in away {
             self.error = Some(format!("{drive} is not connected, so it is left out. Connect it and build the index again to list it."));
         }
@@ -158,6 +161,8 @@ impl Finder {
         self.building = Some(Building { progress: Progress::default(), drives: drives.clone(), is_cancelled: is_cancelled.clone() });
         let (send, shared) = (self.sender(), self.shared.clone());
         std::thread::spawn(move || {
+            // Here, because a network drive that is gone can hold this up for a second.
+            let drives = [&drives[..], &index::new_drives(&drives, &excluded)].concat();
             let mut reported = Instant::now();
             let built = index::create(&file, &drives, &excluded, without_admin, |progress| {
                 if reported.elapsed() >= Duration::from_millis(33) {

@@ -26,6 +26,11 @@ pub fn followed_drives() -> Vec<String> {
     if cfg!(unix) && drives.is_empty() { vec![String::new()] } else { drives }
 }
 
+/// The built-in drives that are neither `known` nor left out.
+pub fn new_drives(known: &[String], excluded: &Excluded) -> Vec<String> {
+    followed_drives().into_iter().filter(|drive| !known.contains(drive) && !excluded.has_drive(drive)).collect()
+}
+
 impl Volume {
     /// The drive `name` with everything up to now taken as read.
     pub fn at_end(name: String) -> Volume {
@@ -45,7 +50,7 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
     for drive in drives {
         let root = PathBuf::from(format!("{drive}{MAIN_SEPARATOR}"));
         // What changes during the scan is read again, from the journal where there is one.
-        let volume = Volume::at_end(drive.clone());
+        let mut volume = Volume::at_end(drive.clone());
         let mut options = excluded.scan_options();
         // A folder that is listed on its own must not be listed again as a part of another one.
         options.exclude.extend(drives.iter().filter(|other| *other != drive).map(|other| PathBuf::from(format!("{other}{MAIN_SEPARATOR}"))));
@@ -55,7 +60,8 @@ pub fn scan(drives: &[String], excluded: &Excluded, mut on_progress: impl FnMut(
             on_progress(Progress { files: before.files + p.files, dirs: before.dirs + p.dirs, allocated: before.allocated + p.allocated, total: before.total + p.total })
         })?;
         if volume.has_journal() && !tree.has_records() {
-            return Err(ScanError::Unreadable(root));
+            // A Dev Drive can keep a journal too, but its numbers do not fit. So it is watched like one without.
+            (volume.journal, volume.next) = (0, 0);
         }
         before = Progress { files: before.files + last.files, dirs: before.dirs + last.dirs, allocated: before.allocated + last.allocated, total: before.total + last.total };
         sources.push(Source { volume, tree });
@@ -93,8 +99,7 @@ pub fn create(file: &Path, drives: &[String], excluded: &Excluded, without_admin
 /// faster, unless `without_admin` says to take the slow way.
 pub fn read_drives(file: &Path, drives: &[String], excluded: &Excluded, without_admin: bool, on_progress: impl FnMut(Progress) -> bool) -> Result<Index, HelperError> {
     let _lock = lock(file)?;
-    let is_wanted = |drive: &&String| !excluded.folders.iter().any(|folder| folder.trim_end_matches(MAIN_SEPARATOR).eq_ignore_ascii_case(drive));
-    let drives: Vec<String> = drives.iter().filter(is_wanted).cloned().collect();
+    let drives: Vec<String> = drives.iter().filter(|drive| !excluded.has_drive(drive)).cloned().collect();
     if drives.is_empty() {
         return Err(HelperError::Failed("Every drive is left out, so there is nothing to list".to_owned()));
     }
@@ -142,4 +147,18 @@ pub fn default_file() -> Option<PathBuf> {
 #[cfg(windows)]
 fn is_fast(drives: &[String]) -> bool {
     volumes().iter().filter(|v| drives.iter().any(|drive| v.root == Path::new(&format!("{drive}\\")))).all(|v| !v.is_faster_as_admin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drive_is_new_unless_it_is_known_or_left_out() {
+        let all = followed_drives();
+        assert_eq!(new_drives(&[], &Excluded::default()), all);
+        assert_eq!(new_drives(&all, &Excluded::default()), [""; 0]);
+        let folders = all.iter().map(|drive| format!("{drive}{MAIN_SEPARATOR}").to_lowercase()).collect();
+        assert_eq!(new_drives(&[], &Excluded { folders, ..Excluded::default() }), [""; 0]);
+    }
 }

@@ -42,7 +42,7 @@ use names::{NameId, Names, compare};
 pub use excluded::Excluded;
 pub use file::FileError;
 pub use answer::{Answer, Health, Request, Row};
-pub use build::{HelperError, default_file, followed_drives, read_drives};
+pub use build::{HelperError, default_file, followed_drives, new_drives, read_drives};
 #[cfg(windows)]
 pub use build::create;
 #[cfg(windows)]

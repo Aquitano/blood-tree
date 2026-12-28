@@ -18,6 +18,11 @@ pub struct Excluded {
 }
 
 impl Excluded {
+    /// Whether a whole drive is left out, which is written like a folder.
+    pub fn has_drive(&self, drive: &str) -> bool {
+        self.folders.iter().any(|folder| folder.trim_end_matches(MAIN_SEPARATOR).eq_ignore_ascii_case(drive))
+    }
+
     /// `folder` is the path of the folder the item is in, and only asked for when it matters.
     pub fn has(&self, name: &str, flags: Flags, folder: impl FnOnce() -> String) -> bool {
         if self.hidden && flags.has(Flags::HIDDEN) || self.system && flags.has(Flags::SYSTEM) {
