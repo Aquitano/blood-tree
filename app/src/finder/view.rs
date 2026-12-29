@@ -499,7 +499,7 @@ pub fn pick_more(s: &mut State, picked: &str) {
     match picked {
         "background" => {
             s.set_background(!s.settings.keeps_in_tray);
-            s.save_settings_soon();
+            s.settings_saver()();
         }
         "autostart" => s.toggle_autostart(),
         "setup" => s.finder.open_setup(),
@@ -508,7 +508,7 @@ pub fn pick_more(s: &mut State, picked: &str) {
         _ => {
             if let Some(keys) = picked.strip_prefix("hotkey-") {
                 s.set_hotkey(Some(keys.to_owned()).filter(|keys| !keys.is_empty()));
-                s.save_settings_soon();
+                s.settings_saver()();
             }
         }
     }

@@ -116,13 +116,9 @@ fn a_close_that_was_on_its_way_does_not_end_a_program_that_promised_its_window()
 fn what_was_set_is_kept_when_the_program_is_stopped_by_force() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("settings.json");
-    let kept = |fits: fn(&Settings) -> bool| (0..200).any(|_| {
-        std::thread::sleep(Duration::from_millis(10));
-        fits(&Settings::load(&file))
-    });
     let mut state = State::with_settings(Settings::default(), Some(file.clone()));
-    view::pick_more(&mut state, "background");
-    assert!(kept(|settings| !settings.keeps_in_tray));
-    view::pick_more(&mut state, "background");
-    assert!(kept(|settings| settings.keeps_in_tray));
+    for is_on in [false, true, false] {
+        view::pick_more(&mut state, "background");
+        assert_eq!(Settings::load(&file).keeps_in_tray, is_on);
+    }
 }

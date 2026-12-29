@@ -97,7 +97,7 @@ impl State {
         self.finder.is_ending = !(self.settings.keeps_in_tray && self.finder.tray.is_some());
         if !self.finder.is_ending {
             // From the tray the program may be stopped by force, such as by the end of Windows or an update.
-            self.save_settings_soon();
+            self.settings_saver()();
         }
         self.finder.is_ending
     }

@@ -481,7 +481,7 @@ impl State {
         self.read_volumes();
     }
 
-    pub fn save_settings_soon(&self) {
+    fn save_settings_soon(&self) {
         let save = self.settings_saver();
         std::thread::spawn(save);
     }
