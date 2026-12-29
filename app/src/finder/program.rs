@@ -95,12 +95,20 @@ impl State {
         // A scan can take more memory than the index, and nobody looks at it anymore.
         self.forget_scan();
         self.finder.is_ending = !(self.settings.keeps_in_tray && self.finder.tray.is_some());
+        if !self.finder.is_ending {
+            // From the tray the program may be stopped by force, such as by the end of Windows or an update.
+            self.settings_saver()();
+        }
         self.finder.is_ending
     }
 
     /// Keeps the program in the tray when its window closes, or no longer.
     pub fn set_background(&mut self, is_on: bool) {
         self.settings.keeps_in_tray = is_on;
+        self.show_tray(is_on);
+    }
+
+    pub fn show_tray(&mut self, is_on: bool) {
         self.finder.tray = None;
         let Some(app) = self.finder.app.clone().filter(|_| is_on) else { return };
         let Ok(icon) = TrayIcon::from_png_resized(include_bytes!("../../../assets/tree.png"), 32) else { return };

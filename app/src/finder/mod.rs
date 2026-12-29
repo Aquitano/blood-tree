@@ -299,7 +299,8 @@ impl State {
         }
         let changed = self.finder.poll(self.settings.found_order);
         if was != Status::Ready && self.finder.status == Status::Ready {
-            self.set_background(self.settings.keeps_in_tray);
+            // Without its window nothing else would show that it runs, or could end it.
+            self.show_tray(self.settings.keeps_in_tray || program::is_background());
             self.set_hotkey(self.settings.hotkey.clone());
         }
         changed
